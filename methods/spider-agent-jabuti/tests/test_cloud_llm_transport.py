@@ -466,6 +466,28 @@ class TestCloudLLMTransport(unittest.TestCase):
         self.assertEqual(mock_post.call_count, 2)
         self.assertEqual(mock_sleep.call_count, 1)
 
+    @patch("spider_agent.agent.models.requests.post")
+    def test_missing_content_key_returns_empty_string(self, mock_post):
+        mock_post.return_value = _make_response(
+            200,
+            {
+                "model": "gemini-3.1-flash-lite",
+                "choices": [{"index": 0, "finish_reason": "length", "message": {"role": "assistant"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 16, "total_tokens": 26},
+            },
+        )
+        ok, content = call_llm(
+            {
+                "model": "gemini-3.1-flash-lite",
+                "provider": "openai_compatible",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                "api_key": "test-key",
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+            }
+        )
+        self.assertTrue(ok)
+        self.assertEqual(content, "")
+
 
 if __name__ == "__main__":
     unittest.main()

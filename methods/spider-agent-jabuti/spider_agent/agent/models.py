@@ -363,7 +363,8 @@ def _call_openai_compatible(
         status_code = response.status_code
         if status_code == 200:
             resp_json = response.json()
-            output_message = resp_json["choices"][0]["message"]["content"]
+            message_obj = resp_json["choices"][0].get("message") or {}
+            output_message = message_obj.get("content")
             if output_message is None:
                 output_message = ""
             usage = resp_json.get("usage") or {}
