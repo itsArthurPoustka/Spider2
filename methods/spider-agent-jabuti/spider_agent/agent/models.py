@@ -133,6 +133,7 @@ _OPENAI_COMPAT_PROVIDERS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
     "deepseek": ("https://api.deepseek.com/v1/chat/completions", ("DEEPSEEK_API_KEY", "OPENAI_API_KEY")),
     "openrouter": ("https://openrouter.ai/api/v1/chat/completions", ("OPENROUTER_API_KEY", "OPENAI_API_KEY")),
     "together": ("https://api.together.xyz/v1/chat/completions", ("TOGETHER_API_KEY", "OPENAI_API_KEY")),
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY")),
 }
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "host.docker.internal"})
 
@@ -186,6 +187,8 @@ def _extract_error_code_and_message(response: Any) -> Tuple[str, str]:
     message = ""
     try:
         error_info = response.json()
+        if isinstance(error_info, list) and error_info and isinstance(error_info[0], dict):
+            error_info = error_info[0]
         if isinstance(error_info, dict):
             err_obj = error_info.get("error")
             if isinstance(err_obj, dict):
@@ -444,7 +447,7 @@ def _call_llm_inner(payload):
     model = actual_model
     stop = ["Observation:", "\n\n\n\n", "\n \n \n"]
 
-    if provider in ("ollama", "local", "vllm", "openai_compatible", "openai", "groq", "deepseek", "openrouter", "together"):
+    if provider in ("ollama", "local", "vllm", "openai_compatible", "openai", "groq", "deepseek", "openrouter", "together", "gemini"):
         return _call_openai_compatible(endpoint_url, api_key, actual_model, payload, provider=provider)
 
     elif model.startswith("azure"):

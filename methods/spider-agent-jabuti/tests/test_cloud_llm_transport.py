@@ -1,14 +1,23 @@
 import copy
+import json
 import os
+from pathlib import Path
+import shlex
+import shutil
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
 import requests
 
+from akoflow import benchmark_task as bt
+from akoflow import generate_akoflow_workflow as gen
 from spider_agent.agent import models
 from spider_agent.agent.agents import PromptAgent
 from spider_agent.agent.models import (
     ProviderInfraError,
+    _extract_error_code_and_message,
     call_llm,
     get_last_llm_meta,
     get_last_llm_usage,
@@ -170,6 +179,35 @@ class TestResolveLLMConfig(unittest.TestCase):
         self.assertEqual(agent.tokens_total, 0)
         self.assertEqual(agent.last_llm_meta, {})
         self.assertEqual(agent.llm_retries, 0)
+
+    def test_provider_gemini_resolution_key_priority_and_prefix_stripping(self):
+        expected_ep = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        with patch.dict(
+            os.environ,
+            {"GEMINI_API_KEY": "gem_primary", "GOOGLE_API_KEY": "goog_secondary", "OPENAI_API_KEY": "sk_fallback"},
+            clear=True,
+        ):
+            explicit = resolve_llm_config({"model": "gemini-3.1-flash-lite", "provider": "gemini"})
+            inferred_prefix = resolve_llm_config({"model": "gemini/gemini-3.1-flash-lite"})
+            explicit_with_prefix = resolve_llm_config({"model": "gemini/gemini-2.5-flash", "provider": "gemini"})
+            explicit_with_base_url = resolve_llm_config(
+                {"model": "gemini-3.1-flash-lite", "provider": "gemini", "base_url": expected_ep + "/"}
+            )
+            foreign_prefix = resolve_llm_config({"model": "openai/gpt-4o", "provider": "gemini"})
+
+        self.assertEqual(explicit, ("gemini-3.1-flash-lite", "gemini", expected_ep, "gem_primary"))
+        self.assertEqual(inferred_prefix, ("gemini-3.1-flash-lite", "gemini", expected_ep, "gem_primary"))
+        self.assertEqual(explicit_with_prefix, ("gemini-2.5-flash", "gemini", expected_ep, "gem_primary"))
+        self.assertEqual(explicit_with_base_url, ("gemini-3.1-flash-lite", "gemini", expected_ep, "gem_primary"))
+        self.assertEqual(foreign_prefix, ("openai/gpt-4o", "gemini", expected_ep, "gem_primary"))
+
+        with patch.dict(os.environ, {"GOOGLE_API_KEY": "goog_only"}, clear=True):
+            goog_cfg = resolve_llm_config({"model": "gemini-3.1-flash-lite", "provider": "gemini"})
+        self.assertEqual(goog_cfg, ("gemini-3.1-flash-lite", "gemini", expected_ep, "goog_only"))
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk_only"}, clear=True):
+            oai_cfg = resolve_llm_config({"model": "gemini-3.1-flash-lite", "provider": "gemini"})
+        self.assertEqual(oai_cfg, ("gemini-3.1-flash-lite", "gemini", expected_ep, "sk_only"))
 
 
 class TestCloudLLMTransport(unittest.TestCase):
@@ -487,6 +525,255 @@ class TestCloudLLMTransport(unittest.TestCase):
         )
         self.assertTrue(ok)
         self.assertEqual(content, "")
+
+    @patch("spider_agent.agent.models.requests.post")
+    def test_provider_gemini_routes_through_openai_compatible_without_legacy_override(self, mock_post):
+        expected_ep = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        mock_post.return_value = _make_response(
+            200,
+            {
+                "model": "gemini-3.1-flash-lite",
+                "choices": [{"message": {"content": 'Thought: ok\nAction: Terminate(output="chosen.csv")'}}],
+                "usage": {"prompt_tokens": 15, "completion_tokens": 9, "total_tokens": 24},
+            },
+        )
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "gem_secret"}, clear=True):
+            ok, content = call_llm(
+                {
+                    "model": "gemini/gemini-3.1-flash-lite",
+                    "provider": "gemini",
+                    "messages": [{"role": "user", "content": [{"type": "text", "text": "SELECT 1"}]}],
+                }
+            )
+        self.assertTrue(ok)
+        self.assertIn("Terminate", content)
+        mock_post.assert_called_once()
+        self.assertEqual(mock_post.call_args.args[0], expected_ep)
+        self.assertEqual(mock_post.call_args.kwargs["headers"]["Authorization"], "Bearer gem_secret")
+        self.assertEqual(mock_post.call_args.kwargs["json"]["model"], "gemini-3.1-flash-lite")
+        meta = get_last_llm_meta()
+        self.assertEqual(meta["provider"], "gemini")
+        self.assertEqual(meta["endpoint"], expected_ep)
+
+        # Even legacy model name routes through OpenAI-compatible transport when provider="gemini"
+        mock_post.reset_mock()
+        with patch.dict(os.environ, {"GOOGLE_API_KEY": "goog_secret"}, clear=True):
+            ok_legacy, _ = call_llm(
+                {
+                    "model": "gemini-1.5-pro-latest",
+                    "provider": "gemini",
+                    "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+                }
+            )
+        self.assertTrue(ok_legacy)
+        self.assertEqual(mock_post.call_args.args[0], expected_ep)
+        self.assertEqual(mock_post.call_args.kwargs["headers"]["Authorization"], "Bearer goog_secret")
+
+    @patch("spider_agent.agent.models.time.sleep")
+    @patch("spider_agent.agent.models.requests.post")
+    def test_list_wrapped_error_body_parsed_in_extract_and_transport(self, mock_post, mock_sleep):
+        resp_402 = _make_response(
+            402,
+            [{"error": {"code": 402, "message": "Insufficient quota for Gemini API", "status": "FAILED_PRECONDITION"}}],
+        )
+        code, message = _extract_error_code_and_message(resp_402)
+        self.assertEqual(code, "402")
+        self.assertEqual(message, "Insufficient quota for Gemini API")
+
+        mock_post.return_value = resp_402
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "gem_secret"}, clear=True):
+            ok, err_code = call_llm(
+                {
+                    "model": "gemini-3.1-flash-lite",
+                    "provider": "gemini",
+                    "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+                }
+            )
+        self.assertFalse(ok)
+        self.assertEqual(err_code, "402")
+        mock_sleep.assert_not_called()
+
+        # List-wrapped 400 context-length message should also map to context_length_exceeded
+        mock_post.return_value = _make_response(
+            400,
+            [{"error": {"code": 400, "message": "Request has too many tokens for model"}}],
+        )
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "gem_secret"}, clear=True):
+            ok_ctx, err_ctx = call_llm(
+                {
+                    "model": "gemini-3.1-flash-lite",
+                    "provider": "gemini",
+                    "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+                }
+            )
+        self.assertFalse(ok_ctx)
+        self.assertEqual(err_ctx, "context_length_exceeded")
+
+
+class TestGeminiBenchmarkAndCore14(unittest.TestCase):
+    def test_benchmark_task_gemini_contract(self):
+        expected_ep = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        self.assertIn("gemini", bt.CLOUD_PROVIDERS)
+        self.assertEqual(bt.DEFAULT_PROVIDER_BASE_URLS["gemini"], expected_ep)
+        self.assertEqual(bt.PROVIDER_API_KEY_ENVS["gemini"], ("GEMINI_API_KEY", "GOOGLE_API_KEY"))
+        self.assertEqual(bt.validate_endpoint(expected_ep + "/", "gemini"), expected_ep)
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "gem_env_key"}, clear=True):
+            cfg = bt._resolve_provider_config("gemini", "gemini/gemini-3.1-flash-lite", None, {})
+        self.assertEqual(cfg["mode"], "benchmark-live")
+        self.assertEqual(cfg["resolved_model"], "gemini-3.1-flash-lite")
+        self.assertEqual(cfg["endpoint"], expected_ep)
+        self.assertEqual(cfg["api_key"], "gem_env_key")
+
+        with patch.dict(os.environ, {"GOOGLE_API_KEY": "goog_env_key"}, clear=True):
+            cfg_goog = bt._resolve_provider_config("gemini", "gemini-3.1-flash-lite", None, {})
+        self.assertEqual(cfg_goog["api_key"], "goog_env_key")
+
+    def test_run_benchmark_task_scales_psql_timeout_for_full15_statement_timeout(self):
+        examples_jsonl = Path(__file__).resolve().parents[1] / "examples" / "jabuti.jsonl"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dictionary = root / "dicionario_dados_Jabuti.pdf"
+            dictionary.write_bytes(b"%PDF-1.4 sample")
+            bundle = root / "bundle"
+            bt.stage_benchmark(examples_jsonl, dictionary, bundle, instances="0")
+
+            handoff = root / "handoff"
+            mnt_dir = root / "mnt"
+            mnt_dir.mkdir()
+            for name in bt.REAL_RESOURCES:
+                shutil.copyfile(bundle / "local_jabuti_000" / name, mnt_dir / name)
+
+            snap = {
+                "pair_id": str(uuid4()),
+                "archive_sha256": "a" * 64,
+                "source_revision": "rev-001",
+                "restore_profile": "full15",
+                "restore_log_sha256": "b" * 64,
+                "cluster_id": "12345",
+                "server_version_num": "160015",
+                "schema_fingerprint": "c" * 64,
+            }
+            cfg = {
+                "host": "127.0.0.1",
+                "port": 55432,
+                "password": "secret",
+                "llm_api_key": "gem_test_key",
+                "snapshot": snap,
+            }
+            mock_env = MagicMock()
+            mock_env.mnt_dir = str(mnt_dir)
+            mock_env.shell.sql_history = []
+            mock_agent = MagicMock()
+            mock_agent.system_message = "sys"
+            mock_agent.t_llm_ms = 1.0
+            mock_agent.t_db_ms = 1.0
+            mock_agent.tokens_prompt = 10
+            mock_agent.tokens_completion = 5
+            mock_agent.tokens_total = 15
+            mock_agent.llm_retries = 0
+            mock_agent.get_trajectory.return_value = {"Task": "q", "system_message": "sys", "trajectory": []}
+
+            def _fake_run():
+                (mnt_dir / "chosen.csv").write_text("col\n1\n", encoding="utf-8")
+                return True, "chosen.csv"
+
+            mock_agent.run.side_effect = _fake_run
+
+            with patch.object(bt, "connection_config", return_value=cfg), \
+                 patch.object(bt, "LiveActivityEnvironment", return_value=mock_env) as env_cls, \
+                 patch.object(bt, "PromptAgent", return_value=mock_agent) as agent_cls:
+                code = bt.run_benchmark_task(
+                    task_id="local_jabuti_000",
+                    model="gemini-3.1-flash-lite",
+                    provider="gemini",
+                    bundle_dir=bundle,
+                    handoff_dir=handoff,
+                    statement_timeout_ms=60000,
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(
+                agent_cls.call_args.kwargs["base_url"],
+                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            )
+            self.assertEqual(agent_cls.call_args.kwargs["api_key"], "gem_test_key")
+            self.assertEqual(env_cls.call_args.kwargs["psql_timeout_s"], 75)
+            self.assertEqual(env_cls.call_args.kwargs["statement_timeout_ms"], 60000)
+            receipt = json.loads((handoff / "local_jabuti_000" / "receipt.json").read_text(encoding="utf-8"))
+            self.assertEqual(receipt["parameters"]["psql_timeout_s"], 75)
+
+    def test_generate_dag_with_provider_gemini_and_psql_timeout_s(self):
+        self.assertIn("gemini", gen.ALLOWED_BENCHMARK_PROVIDERS)
+        tasks = [{"instance_id": "local_jabuti_000"}, {"instance_id": "local_jabuti_001"}]
+        dag = gen.build_benchmark_dag(
+            tasks=tasks,
+            prediction_image="pred:v1",
+            evaluation_image="eval:v1",
+            sql_config_path="/etc/jabuti/sql.json",
+            model="gemini/gemini-3.1-flash-lite",
+            provider="gemini",
+        )
+        argv = shlex.split(dag["spec"]["activities"][0]["run"])
+        self.assertEqual(argv[argv.index("--provider") + 1], "gemini")
+        self.assertEqual(argv[argv.index("--model") + 1], "gemini/gemini-3.1-flash-lite")
+        self.assertNotIn("--base_url", argv)
+        self.assertNotIn("--psql_timeout_s", argv)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_yaml = Path(tmp) / "gemini.yaml"
+            rc = gen.main([
+                "--benchmark-dag",
+                "--instances", "0-1",
+                "--prediction-image", "pred:v1",
+                "--evaluation-image", "eval:v1",
+                "--sql-config-path", "/etc/jabuti/sql.json",
+                "--model", "gemini-3.1-flash-lite",
+                "--provider", "gemini",
+                "--statement-timeout-ms", "60000",
+                "--psql-timeout-s", "75",
+                "--output_yaml", str(out_yaml),
+            ])
+            self.assertEqual(rc, 0)
+            yaml_text = out_yaml.read_text(encoding="utf-8")
+            self.assertIn("--provider gemini", yaml_text)
+            self.assertIn("--psql_timeout_s 75", yaml_text)
+            self.assertNotIn("--base_url", yaml_text)
+
+            bad_rc = gen.main(["--psql-timeout-s", "75", "--output_yaml", str(out_yaml)])
+            self.assertEqual(bad_rc, 1)
+
+    def test_filter_tasks_core14_returns_54_non_stock_tasks(self):
+        examples_jsonl = Path(__file__).resolve().parents[1] / "examples" / "jabuti.jsonl"
+        all_tasks = gen.load_jabuti_tasks(str(examples_jsonl))
+        self.assertEqual(len(all_tasks), 69)
+
+        core_tasks = gen.filter_tasks(all_tasks, "core14")
+        core_upper = gen.filter_tasks(all_tasks, " CORE14 ")
+        self.assertEqual(len(core_tasks), 54)
+        self.assertEqual([t["instance_id"] for t in core_tasks], [t["instance_id"] for t in core_upper])
+
+        for t in core_tasks:
+            sql_lower = (t.get("gold_sql") or "").lower()
+            self.assertNotIn("instituicao_estoca_produto", sql_lower)
+            self.assertNotIn("mv_estoque_mais_recente", sql_lower)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_yaml = Path(tmp) / "core14.yaml"
+            rc = gen.main([
+                "--benchmark-dag",
+                "--instances", "core14",
+                "--prediction-image", "pred:v1",
+                "--evaluation-image", "eval:v1",
+                "--sql-config-path", "/etc/jabuti/sql.json",
+                "--model", "gemini-3.1-flash-lite",
+                "--provider", "gemini",
+                "--output_yaml", str(out_yaml),
+            ])
+            self.assertEqual(rc, 0)
+            yaml_text = out_yaml.read_text(encoding="utf-8")
+            self.assertEqual(yaml_text.count("- name: predict-local_jabuti_"), 54)
+            self.assertNotIn("predict-local_jabuti_009", yaml_text)
+            self.assertNotIn("predict-local_jabuti_068", yaml_text)
 
 
 if __name__ == "__main__":

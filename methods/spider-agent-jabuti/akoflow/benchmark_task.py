@@ -73,7 +73,7 @@ BENCHMARK_SNAPSHOT_ARGS = (
 )
 
 CLOUD_PROVIDERS = frozenset({
-    "groq", "openai", "openai_compatible", "openrouter", "together", "deepseek",
+    "groq", "openai", "openai_compatible", "openrouter", "together", "deepseek", "gemini",
 })
 LOCAL_HOSTS = frozenset({"host.docker.internal", "localhost", "127.0.0.1", "::1"})
 DEFAULT_PROVIDER_BASE_URLS = {
@@ -82,6 +82,7 @@ DEFAULT_PROVIDER_BASE_URLS = {
     "openrouter": "https://openrouter.ai/api/v1",
     "together": "https://api.together.xyz/v1",
     "deepseek": "https://api.deepseek.com/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
 }
 PROVIDER_API_KEY_ENVS = {
     "groq": ("GROQ_API_KEY",),
@@ -90,6 +91,7 @@ PROVIDER_API_KEY_ENVS = {
     "together": ("TOGETHER_API_KEY",),
     "deepseek": ("DEEPSEEK_API_KEY",),
     "openai_compatible": ("LLM_API_KEY", "OPENAI_API_KEY"),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
 }
 SNAPSHOT_FIELDS = frozenset({
     "pair_id",
@@ -382,6 +384,13 @@ def run_benchmark_task(
     """Execute one benchmark task with full snapshot attestation and outcome separation."""
     if wall_seconds <= 0:
         raise ValueError("Expected positive wall_seconds")
+    if psql_timeout_s <= 0:
+        raise ValueError("Expected positive psql_timeout_s")
+    effective_psql_timeout_s = (
+        max(psql_timeout_s, ((statement_timeout_ms + 999) // 1000) + 15)
+        if statement_timeout_ms > 0
+        else psql_timeout_s
+    )
     handoff = Path("handoff") if handoff_dir is None else Path(handoff_dir)
     handoff.mkdir(mode=0o700)
 
@@ -397,7 +406,7 @@ def run_benchmark_task(
         "max_memory_length": max_memory_length,
         "wall_seconds": wall_seconds,
         "statement_timeout_ms": statement_timeout_ms,
-        "psql_timeout_s": psql_timeout_s,
+        "psql_timeout_s": effective_psql_timeout_s,
     }
     mode = "benchmark-scripted" if provider == "scripted-sql" else "benchmark-live"
     resolved_model = _resolve_model_name(model, provider) if provider != "scripted-sql" else model
@@ -477,7 +486,7 @@ def run_benchmark_task(
                 env = LiveActivityEnvironment(
                     record,
                     str(clean_res),
-                    psql_timeout_s=psql_timeout_s,
+                    psql_timeout_s=effective_psql_timeout_s,
                     statement_timeout_ms=statement_timeout_ms,
                     allow_any_task=True,
                 )

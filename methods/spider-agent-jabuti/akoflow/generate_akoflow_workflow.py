@@ -40,8 +40,14 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = os.path.dirname(SCRIPT_DIR) if os.path.basename(SCRIPT_DIR) == "akoflow" else SCRIPT_DIR
 DEFAULT_OUTPUT_YAML = os.path.join(SCRIPT_DIR if os.path.basename(SCRIPT_DIR) == "akoflow" else os.path.join(SCRIPT_DIR, "akoflow"), "workflow_jabuti.yaml")
 ALLOWED_BENCHMARK_PROVIDERS = frozenset(
-    {"scripted-sql", "ollama", "groq", "openai", "openai_compatible", "openrouter", "together", "deepseek"}
+    {"scripted-sql", "ollama", "groq", "openai", "openai_compatible", "openrouter", "together", "deepseek", "gemini"}
 )
+_STOCK_RELATIONS = ("instituicao_estoca_produto", "mv_estoque_mais_recente")
+
+
+def _is_stock_task(task: Dict[str, Any]) -> bool:
+    gold_sql = str(task.get("gold_sql") or "").lower()
+    return any(rel in gold_sql for rel in _STOCK_RELATIONS)
 
 
 def sanitize_model_name(model: str) -> str:
@@ -110,6 +116,7 @@ def filter_tasks(
     """
     Filters the task list according to `--instances`:
       - 'all': returns all tasks in order.
+      - 'core14': returns tasks whose gold_sql does not reference stock tables.
       - Comma-separated indices or IDs (e.g. '0,1,2', '0-5', 'local_jabuti_000'):
         returns the matching tasks in the requested order without duplicates.
     """
@@ -118,6 +125,8 @@ def filter_tasks(
     spec = str(instances_spec).strip()
     if spec.lower() == "all":
         return list(tasks)
+    if spec.lower() == "core14":
+        return [t for t in tasks if not _is_stock_task(t)]
     if not spec:
         raise ValueError("Empty --instances specification; use 'all' or a comma-separated list of instances")
 
@@ -346,6 +355,7 @@ def build_benchmark_dag(
     wall_seconds: int = 600,
     statement_timeout_ms: int = 30000,
     workflow_name: Optional[str] = None,
+    psql_timeout_s: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Build a parallel fan-out/fan-in benchmark DAG with separate prediction and evaluation images."""
     if not tasks:
@@ -373,6 +383,8 @@ def build_benchmark_dag(
         raise ValueError("base_url must be a non-empty string without control characters")
     if max_steps <= 0 or wall_seconds <= 0 or statement_timeout_ms <= 0:
         raise ValueError("max_steps, wall_seconds, and statement_timeout_ms must be positive")
+    if psql_timeout_s is not None and (isinstance(psql_timeout_s, bool) or psql_timeout_s <= 0):
+        raise ValueError("psql_timeout_s must be positive")
 
     task_ids: List[str] = []
     seen_ids = set()
@@ -400,6 +412,8 @@ def build_benchmark_dag(
             "--wall_seconds", str(int(wall_seconds)),
             "--statement_timeout_ms", str(int(statement_timeout_ms)),
         ])
+        if psql_timeout_s is not None:
+            cmd_parts.extend(["--psql_timeout_s", str(int(psql_timeout_s))])
         activities.append({
             "name": f"predict-{tid}",
             "image": prediction_image,
@@ -601,6 +615,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, default=None, help="Max ReAct steps per task for --benchmark-dag (default: 20).")
     parser.add_argument("--wall-seconds", type=int, default=None, help="Per-task wall-clock timeout in seconds for --benchmark-dag (default: 600).")
     parser.add_argument("--statement-timeout-ms", type=int, default=None, help="PostgreSQL statement_timeout in ms for --benchmark-dag (default: 30000).")
+    parser.add_argument("--psql-timeout-s", type=int, default=None, help="Subprocess timeout in seconds for psql queries in --benchmark-dag (default: 45).")
     parser.add_argument("--workflow-name", type=str, default=None, help="Custom workflow name for --benchmark-dag.")
     return parser.parse_args(argv)
 
@@ -614,12 +629,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.max_steps,
             args.wall_seconds,
             args.statement_timeout_ms,
+            args.psql_timeout_s,
             args.workflow_name,
         )
         if not args.benchmark_dag and any(v is not None for v in benchmark_only_flags):
             raise ValueError(
                 "--provider, --base-url, --max-steps, --wall-seconds, "
-                "--statement-timeout-ms, and --workflow-name require --benchmark-dag"
+                "--statement-timeout-ms, --psql-timeout-s, and --workflow-name require --benchmark-dag"
             )
         if args.sql_config_path is not None and not (
             args.local_sql_pilot or args.local_real_task or args.benchmark_dag
@@ -645,6 +661,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 wall_seconds=600 if args.wall_seconds is None else args.wall_seconds,
                 statement_timeout_ms=30000 if args.statement_timeout_ms is None else args.statement_timeout_ms,
                 workflow_name=args.workflow_name,
+                psql_timeout_s=args.psql_timeout_s,
             )
             output = args.output_yaml or os.path.join(SCRIPT_DIR, "workflow_benchmark_dag.yaml")
             write_workflow_yaml(workflow, output)
