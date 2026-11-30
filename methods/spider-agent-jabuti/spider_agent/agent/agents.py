@@ -11,7 +11,7 @@ from typing import Dict, List
 from spider_agent.agent.prompts import BIGQUERY_SYSTEM, LOCAL_SYSTEM, DBT_SYSTEM, SNOWFLAKE_SYSTEM, REFERENCE_PLAN_SYSTEM, POSTGRES_SYSTEM
 from spider_agent.agent.action import Action, Bash, Terminate, CreateFile, EditFile, LOCAL_DB_SQL, BIGQUERY_EXEC_SQL, SNOWFLAKE_EXEC_SQL, BQ_GET_TABLES, BQ_GET_TABLE_INFO, BQ_SAMPLE_ROWS
 from spider_agent.envs.spider_agent import Spider_Agent_Env
-from spider_agent.agent.models import call_llm, get_last_llm_usage
+from spider_agent.agent.models import ProviderInfraError, call_llm, get_last_llm_meta, get_last_llm_usage
 from spider_agent.agent.provenance import detect_export_syntax
 
 
@@ -68,6 +68,8 @@ class PromptAgent:
         self.tokens_completion = 0
         self.tokens_total = 0
         self.export_syntax = "NONE"
+        self.last_llm_meta = {}
+        self.llm_retries = 0
         
     def set_env_and_task(self, env: Spider_Agent_Env):
         self.env = env
@@ -83,6 +85,8 @@ class PromptAgent:
         self.tokens_completion = 0
         self.tokens_total = 0
         self.export_syntax = "NONE"
+        self.last_llm_meta = {}
+        self.llm_retries = 0
         # ─── JABUTI-SQL ADAPTATION ───────────────────────────────────────────
         # JABUTI-SQL JSONL uses 'question' as the field name, which happens to
         # be the same as Spider2-lite.  We add a fallback to 'instruction' for
@@ -157,6 +161,7 @@ class PromptAgent:
             , "The number of observations and actions should be the same."
 
         status = False
+        context_trims = 0
         while not status:
             messages = self.history_messages.copy()
             messages.append({
@@ -183,16 +188,29 @@ class PromptAgent:
                 })
             finally:
                 self.t_llm_ms += (time.perf_counter() - _t0_llm) * 1000.0
-                usage = get_last_llm_usage()
-                self.tokens_prompt += int(usage.get("prompt_tokens") or 0)
-                self.tokens_completion += int(usage.get("completion_tokens") or 0)
-                self.tokens_total += int(usage.get("total_tokens") or 0)
-            response = response.strip()
+                if self.model_call is None:
+                    usage = get_last_llm_usage()
+                    self.tokens_prompt += int(usage.get("prompt_tokens") or 0)
+                    self.tokens_completion += int(usage.get("completion_tokens") or 0)
+                    self.tokens_total += int(usage.get("total_tokens") or 0)
+                    meta = get_last_llm_meta()
+                    self.last_llm_meta = meta
+                    self.llm_retries += int(meta.get("retries") or 0)
+            response = (response or "").strip()
             if not status:
-                if response in ["context_length_exceeded","rate_limit_exceeded","max_tokens","unknown_error"]:
+                if response == "context_length_exceeded":
+                    if len(self.history_messages) <= 3 or context_trims >= 5:
+                        raise ProviderInfraError(
+                            "Context length exceeded and history cannot be trimmed further",
+                            code="context_length_exceeded",
+                        )
                     self.history_messages = [self.history_messages[0]] + self.history_messages[3:]
+                    context_trims += 1
                 else:
-                    raise Exception(f"Failed to call LLM, response: {response}")
+                    raise ProviderInfraError(
+                        f"Failed to call LLM: {response}",
+                        code=str(response),
+                    )
             
 
         try:

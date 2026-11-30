@@ -59,29 +59,54 @@ def connection_config():
     return values
 
 
-def connection_env():
+def _parse_statement_timeout_ms(statement_timeout_ms=None):
+    raw = os.environ.get("JABUTI_STATEMENT_TIMEOUT_MS") if statement_timeout_ms is None else statement_timeout_ms
+    if raw is None or raw == "":
+        return 5000
+    if isinstance(raw, bool):
+        raise ValueError("statement_timeout_ms must be an integer in [1000, 120000]")
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped.isascii() or not stripped.isdecimal():
+            raise ValueError("statement_timeout_ms must be an integer in [1000, 120000]")
+        value = int(stripped)
+    elif isinstance(raw, int):
+        value = raw
+    else:
+        raise ValueError("statement_timeout_ms must be an integer in [1000, 120000]")
+    if not 1000 <= value <= 120000:
+        raise ValueError("statement_timeout_ms must be in [1000, 120000]")
+    return value
+
+
+def connection_env(statement_timeout_ms=None):
     values = connection_config()
     port = values["port"]
     if type(port) is not int or not 1024 <= port <= 65535 or port == 5432:
         raise ValueError("Expected the private fixture's published port")
+    timeout_ms = _parse_statement_timeout_ms(statement_timeout_ms)
     # Resolve in the trusted launcher. The chroot needs no resolver config.
     address = socket.getaddrinfo(values["host"], port, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
     return {"PGHOSTADDR": address, "PGPORT": str(port), "PGPASSWORD": values["password"],
             "PGCONNECT_TIMEOUT": "5", "PGSSLMODE": "disable", "PGGSSENCMODE": "disable",
-            "PGOPTIONS": "-c default_transaction_read_only=on -c statement_timeout=5000"}
+            "PGOPTIONS": f"-c default_transaction_read_only=on -c statement_timeout={timeout_ms}"}
 
 
 def main(cwd, command=None):
-    fixed_query = cwd in {"--fixed-query", "--real-query", "--real-snapshot"} and command is None
-    export = cwd != "--real-snapshot"
+    fixed_query = cwd in {"--fixed-query", "--real-query", "--real-snapshot", "--benchmark-snapshot"} and command is None
+    export = cwd not in {"--real-snapshot", "--benchmark-snapshot"}
     child_env = {"PATH": "/bin", "HOME": "/workspace", "TMPDIR": "/tmp", "LANG": "C"}
     if fixed_query:
         # -I excludes both the caller cwd and PYTHONPATH. Load the contract only
         # from the trusted application installation, before entering the chroot.
         sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-        from akoflow.sql_contract import PSQL_ARGS, REAL_ARGS, SNAPSHOT_ARGS
-        args = {"--fixed-query": PSQL_ARGS, "--real-query": REAL_ARGS,
-                "--real-snapshot": SNAPSHOT_ARGS}[cwd]
+        if cwd == "--benchmark-snapshot":
+            from akoflow.benchmark_task import BENCHMARK_SNAPSHOT_ARGS
+            args = BENCHMARK_SNAPSHOT_ARGS
+        else:
+            from akoflow.sql_contract import PSQL_ARGS, REAL_ARGS, SNAPSHOT_ARGS
+            args = {"--fixed-query": PSQL_ARGS, "--real-query": REAL_ARGS,
+                    "--real-snapshot": SNAPSHOT_ARGS}[cwd]
         child_env.update(connection_env())
         cwd = "/workspace"
     # Load libraries while the trusted interpreter still has its runtime files.

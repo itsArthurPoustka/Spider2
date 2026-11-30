@@ -73,5 +73,28 @@ COPY akoflow/pilot_images/real-input/bundle.json ./real-bundle.json
 COPY evaluation/gold/local_jabuti_016.csv ./pilot-gold/
 COPY akoflow/pilot_images/real-input/gold-lineage.json ./gold-lineage.json
 
+FROM offline-tool AS benchmark-prediction
+COPY --from=query-client /opt/client-root/ /opt/jabuti-tool/
+RUN set -eu; root=/opt/jabuti-tool; \
+    for cmd in cat ls head grep tail wc cut sort; do \
+      src="$(command -v "$cmd")"; \
+      cp "$src" "$root/bin/$cmd"; \
+      ldd "$src" | awk '/=> \// {print $3} /^[[:space:]]*\// {print $1}' > /tmp/benchmark-libs; \
+      for lib in $(cat /tmp/benchmark-libs); do cp -L --parents "$lib" "$root"; done; \
+    done
+COPY spider_agent/ ./spider_agent/
+COPY akoflow/pilot_runner.py akoflow/sql_contract.py akoflow/benchmark_task.py akoflow/generate_akoflow_workflow.py ./akoflow/
+COPY akoflow/pilot_images/benchmark-input/ ./benchmark-input/
+RUN chroot /opt/jabuti-tool /bin/psql --version
+ENV PYTHONPATH=/app
+
+FROM runtime AS benchmark-evaluation
+COPY evaluate_jabuti.py ./
+COPY akoflow/evaluate_benchmark_dag.py ./akoflow/
+COPY examples/jabuti.jsonl ./examples/
+COPY evaluation/gold/ ./evaluation/gold/
+COPY akoflow/pilot_images/benchmark-input/roster.json ./benchmark-input/roster.json
+ENV PYTHONPATH=/app
+
 # Preserve the original default build target.
 FROM evaluation AS default

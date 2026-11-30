@@ -45,4 +45,12 @@
 !evaluation/
 !evaluation/gold/
 !evaluation/gold/local_jabuti_016.csv
+!evaluation/gold/*.csv
 !akoflow/live_task.py
+!akoflow/benchmark_task.py
+!akoflow/evaluate_benchmark_dag.py
+!akoflow/generate_akoflow_workflow.py
+!akoflow/pilot_images/benchmark-input/
+!akoflow/pilot_images/benchmark-input/**
+!examples/
+!examples/jabuti.jsonl

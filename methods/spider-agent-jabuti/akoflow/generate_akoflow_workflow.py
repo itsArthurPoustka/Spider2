@@ -39,6 +39,9 @@ from typing import Any, Dict, List, Optional
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = os.path.dirname(SCRIPT_DIR) if os.path.basename(SCRIPT_DIR) == "akoflow" else SCRIPT_DIR
 DEFAULT_OUTPUT_YAML = os.path.join(SCRIPT_DIR if os.path.basename(SCRIPT_DIR) == "akoflow" else os.path.join(SCRIPT_DIR, "akoflow"), "workflow_jabuti.yaml")
+ALLOWED_BENCHMARK_PROVIDERS = frozenset(
+    {"scripted-sql", "ollama", "groq", "openai", "openai_compatible", "openrouter", "together", "deepseek"}
+)
 
 
 def sanitize_model_name(model: str) -> str:
@@ -327,6 +330,104 @@ def build_local_pilot(prediction_image, evaluation_image, namespace, cpu_limit, 
     }
 
 
+def build_benchmark_dag(
+    tasks: List[Any],
+    prediction_image: str,
+    evaluation_image: str,
+    sql_config_path: str,
+    model: str,
+    provider: str = "groq",
+    base_url: Optional[str] = None,
+    namespace: str = "escience-jabuti",
+    cpu_limit: str = "1",
+    memory_limit: str = "512Mi",
+    eval_memory_limit: str = "1Gi",
+    max_steps: int = 20,
+    wall_seconds: int = 600,
+    statement_timeout_ms: int = 30000,
+    workflow_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build a parallel fan-out/fan-in benchmark DAG with separate prediction and evaluation images."""
+    if not tasks:
+        raise ValueError("tasks must be non-empty")
+    if not prediction_image or not evaluation_image or prediction_image == evaluation_image:
+        raise ValueError("benchmark DAG requires distinct --prediction-image and --evaluation-image")
+    if any(any(c.isspace() for c in img) for img in (prediction_image, evaluation_image)):
+        raise ValueError("image references may not contain whitespace")
+    if (
+        not sql_config_path
+        or not isinstance(sql_config_path, str)
+        or not os.path.isabs(sql_config_path)
+        or any(ord(c) < 32 for c in sql_config_path)
+    ):
+        raise ValueError("sql_config_path must be an absolute path without control characters")
+    if not isinstance(model, str) or not model.strip() or any(ord(c) < 32 for c in model):
+        raise ValueError("model must be a non-empty string without control characters")
+    if provider not in ALLOWED_BENCHMARK_PROVIDERS:
+        raise ValueError(
+            f"unsupported provider '{provider}'; expected one of {sorted(ALLOWED_BENCHMARK_PROVIDERS)}"
+        )
+    if base_url is not None and (
+        not isinstance(base_url, str) or not base_url.strip() or any(ord(c) < 32 for c in base_url)
+    ):
+        raise ValueError("base_url must be a non-empty string without control characters")
+    if max_steps <= 0 or wall_seconds <= 0 or statement_timeout_ms <= 0:
+        raise ValueError("max_steps, wall_seconds, and statement_timeout_ms must be positive")
+
+    task_ids: List[str] = []
+    seen_ids = set()
+    for task in tasks:
+        tid = str(task.get("instance_id") or task.get("id")) if isinstance(task, dict) else str(task)
+        if not tid or any(c.isspace() or ord(c) < 32 for c in tid) or "," in tid:
+            raise ValueError(f"invalid task_id '{tid}'")
+        if tid in seen_ids:
+            raise ValueError(f"duplicate task_id '{tid}'")
+        seen_ids.add(tid)
+        task_ids.append(tid)
+
+    activities: List[Dict[str, Any]] = []
+    for tid in task_ids:
+        cmd_parts = [
+            "python", "-u", "-m", "akoflow.benchmark_task",
+            "--task_id", tid,
+            "--model", model,
+            "--provider", provider,
+        ]
+        if base_url is not None:
+            cmd_parts.extend(["--base_url", base_url])
+        cmd_parts.extend([
+            "--max_steps", str(int(max_steps)),
+            "--wall_seconds", str(int(wall_seconds)),
+            "--statement_timeout_ms", str(int(statement_timeout_ms)),
+        ])
+        activities.append({
+            "name": f"predict-{tid}",
+            "image": prediction_image,
+            "cpuLimit": str(cpu_limit),
+            "memoryLimit": str(memory_limit),
+            "expectedOutputs": [f"handoff/{tid}/receipt.json"],
+            "run": f"JABUTI_SQL_CONFIG={shlex.quote(sql_config_path)} {shlex.join(cmd_parts)}",
+        })
+
+    activities.append({
+        "name": "evaluate",
+        "image": evaluation_image,
+        "dependsOn": [f"predict-{tid}" for tid in task_ids],
+        "cpuLimit": "1",
+        "memoryLimit": str(eval_memory_limit),
+        "run": f"python -u -m akoflow.evaluate_benchmark_dag --expected_tasks {','.join(task_ids)}",
+        "expectedOutputs": [
+            "retained/evaluation_report.json",
+            *[f"retained/{tid}/receipt.json" for tid in task_ids],
+        ],
+    })
+
+    return {
+        "name": workflow_name or f"jabuti-benchmark-{sanitize_model_name(model)}",
+        "spec": {"namespace": namespace, "activities": activities},
+    }
+
+
 def _yaml_scalar(value: str, force_quote: bool = False) -> str:
     """Formats a scalar string safely for YAML 1.2 serialization."""
     s = str(value)
@@ -484,29 +585,76 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--memory_limit",
         type=str,
-        default="2Gi",
-        help="Memory limit per task activity (default: '2Gi').",
+        default=None,
+        help="Memory limit per task activity (default: '2Gi', or '512Mi' with --benchmark-dag).",
     )
     pilots = parser.add_mutually_exclusive_group()
     pilots.add_argument("--local-sql-pilot", action="store_true", help="Generate the SELECT-only fixture pilot.")
     pilots.add_argument("--local-real-task", action="store_true", help="Generate the one real JABUTI parity task.")
+    pilots.add_argument("--benchmark-dag", action="store_true", help="Generate the parallel multi-task benchmark DAG.")
     parser.add_argument("--sql-config-path", help="Runtime path of the trusted SQL connection settings.")
     pilots.add_argument("--local-pilot", action="store_true", help="Generate the single scripted local pilot.")
-    parser.add_argument("--prediction-image", help="Local pilot prediction image, built without gold.")
-    parser.add_argument("--evaluation-image", help="Local pilot evaluator image with the synthetic gold.")
+    parser.add_argument("--prediction-image", help="Local pilot or benchmark prediction image, built without gold.")
+    parser.add_argument("--evaluation-image", help="Local pilot or benchmark evaluator image with gold.")
+    parser.add_argument("--provider", type=str, default=None, help="LLM provider for --benchmark-dag (default: groq).")
+    parser.add_argument("--base-url", type=str, default=None, help="Optional base URL for --benchmark-dag provider.")
+    parser.add_argument("--max-steps", type=int, default=None, help="Max ReAct steps per task for --benchmark-dag (default: 20).")
+    parser.add_argument("--wall-seconds", type=int, default=None, help="Per-task wall-clock timeout in seconds for --benchmark-dag (default: 600).")
+    parser.add_argument("--statement-timeout-ms", type=int, default=None, help="PostgreSQL statement_timeout in ms for --benchmark-dag (default: 30000).")
+    parser.add_argument("--workflow-name", type=str, default=None, help="Custom workflow name for --benchmark-dag.")
     return parser.parse_args(argv)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     try:
-        if args.sql_config_path is not None and not (args.local_sql_pilot or args.local_real_task):
-            raise ValueError("--sql-config-path requires --local-sql-pilot or --local-real-task")
-        if args.local_pilot or args.local_sql_pilot or args.local_real_task:
+        benchmark_only_flags = (
+            args.provider,
+            args.base_url,
+            args.max_steps,
+            args.wall_seconds,
+            args.statement_timeout_ms,
+            args.workflow_name,
+        )
+        if not args.benchmark_dag and any(v is not None for v in benchmark_only_flags):
+            raise ValueError(
+                "--provider, --base-url, --max-steps, --wall-seconds, "
+                "--statement-timeout-ms, and --workflow-name require --benchmark-dag"
+            )
+        if args.sql_config_path is not None and not (
+            args.local_sql_pilot or args.local_real_task or args.benchmark_dag
+        ):
+            raise ValueError("--sql-config-path requires --local-sql-pilot, --local-real-task, or --benchmark-dag")
+        if args.benchmark_dag:
+            if args.image is not None:
+                raise ValueError("--image cannot be used with --benchmark-dag; specify --prediction-image and --evaluation-image")
+            all_tasks = load_jabuti_tasks("examples/jabuti.jsonl" if args.jabuti_jsonl is None else args.jabuti_jsonl)
+            selected_tasks = filter_tasks(all_tasks, "all" if args.instances is None else args.instances)
+            workflow = build_benchmark_dag(
+                tasks=selected_tasks,
+                prediction_image=args.prediction_image,
+                evaluation_image=args.evaluation_image,
+                sql_config_path=args.sql_config_path,
+                model=args.model,
+                provider="groq" if args.provider is None else args.provider,
+                base_url=args.base_url,
+                namespace=args.namespace,
+                cpu_limit=args.cpu_limit,
+                memory_limit="512Mi" if args.memory_limit is None else args.memory_limit,
+                max_steps=20 if args.max_steps is None else args.max_steps,
+                wall_seconds=600 if args.wall_seconds is None else args.wall_seconds,
+                statement_timeout_ms=30000 if args.statement_timeout_ms is None else args.statement_timeout_ms,
+                workflow_name=args.workflow_name,
+            )
+            output = args.output_yaml or os.path.join(SCRIPT_DIR, "workflow_benchmark_dag.yaml")
+            write_workflow_yaml(workflow, output)
+            task_count = len(selected_tasks)
+        elif args.local_pilot or args.local_sql_pilot or args.local_real_task:
             if any(value is not None for value in (args.instances, args.model, args.jabuti_jsonl, args.image)):
                 raise ValueError("the scripted pilot fixes its task, model, inputs and image roles")
+            memory_limit = "2Gi" if args.memory_limit is None else args.memory_limit
             workflow = build_local_pilot(args.prediction_image, args.evaluation_image, args.namespace,
-                                         args.cpu_limit, args.memory_limit, sql_pilot=args.local_sql_pilot,
+                                         args.cpu_limit, memory_limit, sql_pilot=args.local_sql_pilot,
                                          sql_config_path=args.sql_config_path, real_task=args.local_real_task)
             filename = "workflow_local_sql_pilot.yaml" if args.local_sql_pilot else "workflow_local_pilot.yaml"
             if args.local_real_task:
@@ -526,7 +674,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 namespace=args.namespace,
                 image="spider-agent-runner:latest" if args.image is None else args.image,
                 cpu_limit=args.cpu_limit,
-                memory_limit=args.memory_limit,
+                memory_limit="2Gi" if args.memory_limit is None else args.memory_limit,
             )
             task_count = len(workflow["spec"]["activities"]) - 2
     except Exception as exc:

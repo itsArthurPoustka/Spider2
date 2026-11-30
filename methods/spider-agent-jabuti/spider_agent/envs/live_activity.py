@@ -13,9 +13,11 @@ from spider_agent.envs.live_shell import parse_psql
 
 
 class LiveShell(ActivityShell):
-    def __init__(self):
+    def __init__(self, *, psql_timeout_s=15, statement_timeout_ms=5000):
         super().__init__()
         self.sql_history = []
+        self.psql_timeout_s = psql_timeout_s
+        self.statement_timeout_ms = statement_timeout_ms
 
     def exec_run(self, command, workdir):
         if (self.closed or command[:2] != ["bash", "-c"] or len(command) != 3
@@ -28,12 +30,20 @@ class LiveShell(ActivityShell):
         except ValueError as exc:
             return 1, str(exc).encode()
         launcher = Path(__file__).with_name("live_shell.py")
+        launch_env = {
+            "JABUTI_SQL_CONFIG": os.environ["JABUTI_SQL_CONFIG"],
+            "JABUTI_STATEMENT_TIMEOUT_MS": str(self.statement_timeout_ms),
+        }
         with tempfile.TemporaryFile() as output:
-            result = subprocess.run(
-                [sys.executable, "-I", str(launcher)], input=json.dumps(command[2]).encode(),
-                stdout=output, stderr=subprocess.STDOUT, env={"JABUTI_SQL_CONFIG": os.environ["JABUTI_SQL_CONFIG"]},
-                timeout=15, check=False,
-            )
+            try:
+                result = subprocess.run(
+                    [sys.executable, "-I", str(launcher)], input=json.dumps(command[2]).encode(),
+                    stdout=output, stderr=subprocess.STDOUT, env=launch_env,
+                    timeout=self.psql_timeout_s, check=False,
+                )
+            except subprocess.TimeoutExpired:
+                self.sql_history.append(dict(record, exit_code=124))
+                return 124, f"SQL command timed out after {self.psql_timeout_s}s.".encode()
             output.seek(0)
             observation = output.read(128 * 1024)
         self.sql_history.append(dict(record, exit_code=result.returncode))
@@ -41,11 +51,31 @@ class LiveShell(ActivityShell):
 
 
 class LiveActivityEnvironment(ActivityEnvironment):
-    def __init__(self, task_config, task_source_dir):
+    def __init__(self, task_config, task_source_dir, *, psql_timeout_s=15,
+                 statement_timeout_ms=5000, allow_any_task=False):
+        if not allow_any_task and task_config.get("instance_id") != "local_jabuti_016":
+            raise ValueError("LiveActivityEnvironment requires allow_any_task=True for non-pilot tasks")
+        self.allow_any_task = allow_any_task
         super().__init__(task_config, task_source_dir, real_task=True)
         from spider_agent.controllers.python import PythonController
-        self.shell = LiveShell()
+        self.shell = LiveShell(psql_timeout_s=psql_timeout_s,
+                               statement_timeout_ms=statement_timeout_ms)
         self.controller = PythonController(self.shell, self.work_dir, mnt_dir=self.mnt_dir)
+
+    def check_benchmark_snapshot(self, snapshot):
+        from akoflow.benchmark_task import check_benchmark_snapshot
+
+        launcher = Path(__file__).with_name("pilot_shell.py")
+        launch_env = {
+            "JABUTI_SQL_CONFIG": os.environ["JABUTI_SQL_CONFIG"],
+            "JABUTI_STATEMENT_TIMEOUT_MS": str(self.shell.statement_timeout_ms),
+        }
+        result = subprocess.run(
+            [sys.executable, "-I", str(launcher), "--benchmark-snapshot"],
+            stdin=subprocess.DEVNULL, capture_output=True,
+            timeout=self.shell.psql_timeout_s, check=True, env=launch_env,
+        )
+        check_benchmark_snapshot(result.stdout, snapshot)
 
     def step(self, action):
         from spider_agent.agent.action import CreateFile, EditFile
