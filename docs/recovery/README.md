@@ -2,7 +2,13 @@
 
 ## Current operator guides and results
 
-Follow the [AkôFlow Desktop API guide](akoflow-api.md) for local import, scheduling, submission and native evidence export. Use the [live runbook](local-live-runbook.md) for one unscored Ollama task. The [reader-scope retry](live-32b-task016-reader-retry.md) produced the selected submission. The [evaluator record](task016-evaluator-verification.json) records a score of 1/1 against independently reproduced gold. Earlier approval requests below describe the historical recovery sequence.
+**Verified parallel pipeline (30 November 2026).** The recovery architecture has been implemented, tested (108 unit tests), and verified end-to-end on AkôFlow Desktop `v1.0.36` on Apple Silicon across commits `f9ca98da`..`7b968d04`:
+- **One-command runner**: Start with [`methods/spider-agent-jabuti/README.md`](../../methods/spider-agent-jabuti/README.md) and [`methods/spider-agent-jabuti/akoflow/README_AKOFLOW.md`](../../methods/spider-agent-jabuti/akoflow/README_AKOFLOW.md) to run `run_akoflow_benchmark.py` with cloud LLMs (`gemini`, `groq`, `openai`, `deepseek`, `openrouter`, `together`, `openai_compatible`), local `ollama`, or `scripted-sql`.
+- **Full technical & paper reference**: See [System state and paper guide](system-state-and-paper-guide.md) for the complete architecture, sandbox vs. standalone comparison, threats to validity, 4-layer provenance inventory, and retrieval guide.
+- **Verified live parallel run**: `gemini-3.1-flash-lite` on `local_jabuti_000..005` (`W=3`, `jabuti-gemini31fl-parallel6-e7916fb72f6f-r1`) completed 6/6 tasks, scored 4/6 canonically, achieved 2.11x parallel speedup, and ingested cleanly into SQLite (`provenance.db`); archived under `methods/spider-agent-jabuti/output/akoflow-gemini-3.1-flash-lite/`.
+- **Verified single-task Ollama run**: Local `qwen2.5-coder:32b` on `local_jabuti_016` scored 1/1 against independently reproduced gold ([reader-scope retry](live-32b-task016-reader-retry.md) · [evaluator record](task016-evaluator-verification.json)).
+
+Low-level Desktop API details remain in the [AkôFlow Desktop API guide](akoflow-api.md), and the earlier single-task Ollama runbook is preserved in [local-live-runbook.md](local-live-runbook.md). The historical recovery sequence and pre-implementation defect investigations are preserved below.
 
 **Concurrency gate.** Three local SQL predictions ran concurrently. The interrupted cohort produced no score, and a fresh retry preserved the original evidence. [Run IDs and assertions](cohort-step-1.md)
 

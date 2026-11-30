@@ -8,18 +8,40 @@
 
 ## Run JABUTI-SQL with Spider Agent and AkôFlow
 
-This checkout includes a local PostgreSQL benchmark integration alongside the upstream Spider 2.0 benchmarks. AkôFlow Desktop 1.0.36 schedules the prediction container and transfers its artifacts to a successor activity. Each Spider attempt has a private workspace. The local pilot needs neither a host `/shared/output` directory nor a Docker socket inside the prediction container.
+This repository integrates the **JABUTI-SQL** Brazilian healthcare PostgreSQL benchmark (69 tasks across 3 personas) and **Spider Agent** with the **AkôFlow** scientific workflow engine.
 
-**Verified result.** Local Ollama `qwen2.5-coder:32b` submitted 952 rows for `local_jabuti_016`. An independent evaluator reproduced the frozen gold bytes on a fresh core-14 restore and scored the retained submission **1/1**. This covers one live task on Apple Silicon. The live run retained its output and scoring took place afterward. The scripted concurrency and interruption tests used synthetic tasks. [Live retry report](docs/recovery/live-32b-task016-reader-retry.md) · [Evaluator record](docs/recovery/task016-evaluator-verification.json)
+### Verified Pipeline
+
+A single top-level command (`methods/spider-agent-jabuti/run_akoflow_benchmark.py`) provisions a disposable read-only PostgreSQL database, builds isolated prediction and evaluation images, runs a parallel fan-out/fan-in DAG on AkôFlow Desktop (`v1.0.36`), scores predictions without ever exposing gold answers to the agent, and ingests all provenance and trajectories into SQLite (`provenance.db`):
+
+```bash
+export GEMINI_API_KEY="your-key-here"
+./spider-env/bin/python methods/spider-agent-jabuti/run_akoflow_benchmark.py \
+  --provider gemini \
+  --model gemini-3.1-flash-lite \
+  --instances 0-5 \
+  --concurrency 3 \
+  --output methods/spider-agent-jabuti/output/my-gemini-run
+```
+
+- **Supported providers**: `gemini`, `groq`, `openai`, `deepseek`, `openrouter`, `together`, `ollama`, `openai_compatible`, plus `scripted-sql` for zero-token end-to-end verification.
+- **No Docker socket / no `/shared/output`**: Each prediction task runs in its own AkôFlow-scheduled container with an isolated workspace and a read-only `pilot_reader` database role; AkôFlow transfers completed artifacts natively to the separate evaluator container.
+- **Data profiles**: `--profile core14` (default, 54 non-stock tasks via `--instances core14`, ~15 s restore) or `--profile full15` (all 69 tasks, including the 15 stock tasks; use `--keep-db` / `--reuse-db` to amortize restore time across sweeps).
+
+**Verified local results (Apple Silicon, AkôFlow Desktop `v1.0.36`):**
+- **Parallel cloud LLM (6 tasks, `W=3`)**: `gemini-3.1-flash-lite` on `local_jabuti_000..005` (`jabuti-gemini31fl-parallel6-e7916fb72f6f-r1`) completed **6/6** tasks, scored **4/6** canonically, achieved **2.11x** parallel speedup (`max_observed_concurrency=3`), and ingested cleanly into SQLite (`provenance.db`).
+- **One-command E2E (`scripted-sql`, 6 tasks, `W=3`)**: `run_akoflow_benchmark.py` completed **6/6** tasks, scored **6/6** (`2.82x` speedup), populated `provenance.db`, and tore down all disposable infrastructure cleanly.
+- **Local Ollama (`qwen2.5-coder:32b`, 1 task)**: Scored **1/1** on `local_jabuti_016` against an independently verified `core14` restore ([report](docs/recovery/live-32b-task016-reader-retry.md) · [evaluator record](docs/recovery/task016-evaluator-verification.json)).
 
 | What you want to do | Start here |
 | --- | --- |
-| Learn the Desktop API and submit a local workflow | [API operator guide](docs/recovery/akoflow-api.md) |
-| Run the deterministic two-activity integration check | [One-task pilot](docs/recovery/one-task-pilot.md) |
-| Run the local model against the disposable benchmark database | [Live operator runbook](docs/recovery/local-live-runbook.md) |
-| Inspect retries, isolation checks and earlier architecture decisions | [Recovery evidence index](docs/recovery/README.md) |
+| Run JABUTI-SQL benchmarks with one command (quickstart, providers, evaluation) | [Spider-Agent-JABUTI Guide](methods/spider-agent-jabuti/README.md) |
+| Understand or manually operate the AkôFlow parallel DAG pipeline | [AkôFlow Execution Guide](methods/spider-agent-jabuti/akoflow/README_AKOFLOW.md) |
+| Query accuracy, latencies, and ReAct traces in SQLite | [Provenance Store Guide](methods/spider-agent-jabuti/provenance/README.md) |
+| Read the full architecture, sandbox comparison, and paper reference | [System State & Paper Guide](docs/recovery/system-state-and-paper-guide.md) |
+| Inspect historical recovery investigations and evidence archives | [Recovery Evidence Index](docs/recovery/README.md) |
 
-The default core-14 restore leaves the large stock table empty. Choose the data profile before selecting tasks. The tested local 32B configuration used about 26.3 GiB of model memory at 32,768 tokens and drove substantial system swap on a 48 GiB Mac. A scored multi-task live cohort and remote execution remain unqualified.
+> **Scope note:** All live verifications so far ran locally on macOS Apple Silicon (Docker Desktop + AkôFlow Desktop `v1.0.36`). Remote Linux / AMD64 execution remains untested. Legacy Docker-out-of-Docker scripts (`run_single_task.py`, `workflow_jabuti.yaml`, `/shared/output`) are deprecated; see the guides above for details.
 
 ## 📰 News 
 

@@ -1,303 +1,208 @@
-# AkôFlow Remote Deployment & Execution Guide for JABUTI-SQL
+# AkôFlow Execution & Operator Guide for JABUTI-SQL
 
-For the verified local workspace-based path, start with the [Desktop API operator guide](../../../docs/recovery/akoflow-api.md) and [task-016 live runbook](../../../docs/recovery/local-live-runbook.md). The general generator and infrastructure setup below predate the local pilot.
+This guide documents the **verified AkôFlow-native parallel pipeline** for running the **JABUTI-SQL** benchmark with **Spider Agent** on **AkôFlow Desktop (`v1.0.36`)**.
 
-
-This document provides step-by-step instructions for deploying, executing, and verifying the **JABUTI-SQL** autonomous agent benchmark as a parallel scientific workflow on a remote server using **AkôFlow**.
+> **Important:** This pipeline does **not** use Docker-out-of-Docker (`/var/run/docker.sock`) or a shared host directory (`/shared/output`). Each prediction task runs in its own AkôFlow-managed container with a private workspace, and AkôFlow natively transfers completed artifacts to a separate evaluator container. Legacy DooD scripts are marked deprecated at the bottom of this document.
 
 ---
 
 ## 1. Architecture Overview
 
-The integration models the 69 JABUTI-SQL benchmark tasks as a parallel fan-out / fan-in Directed Acyclic Graph (DAG):
-
+```text
+                       ┌──────────────────────────────────────────┐
+                       │    Disposable PostgreSQL 16 Container    │
+                       │  (tuned, read-only role: pilot_reader)   │
+                       └────────────────────▲─────────────────────┘
+                                            │ SQL (BEGIN READ ONLY + statement_timeout)
+         ┌──────────────────────────────────┼──────────────────────────────────┐
+         │                                  │                                  │
+┌────────┴─────────────────┐  ┌─────────────┴────────────┐  ┌──────────────────┴───────┐
+│ predict-local_jabuti_000 │  │ predict-local_jabuti_001 │  │ predict-local_jabuti_N   │
+│  (benchmark-prediction)  │  │  (benchmark-prediction)  │  │  (benchmark-prediction)  │
+│  - No gold files         │  │  - No gold files         │  │  - No gold files         │
+│  - Sandboxed chroot tool │  │  - Sandboxed chroot tool │  │  - Sandboxed chroot tool │
+│  - 512Mi memory limit    │  │  - 512Mi memory limit    │  │  - 512Mi memory limit    │
+└────────┬─────────────────┘  └─────────────┬────────────┘  └──────────────────┬───────┘
+         │  (AkôFlow native workspace transfer: receipt.json + result.csv)     │
+         └──────────────────────────────────┼──────────────────────────────────┘
+                                            ▼
+                       ┌──────────────────────────────────────────┐
+                       │           evaluate-benchmark             │
+                       │         (benchmark-evaluation)           │
+                       │   - Canonical pandas table comparator    │
+                       │   - Frozen gold CSVs (isolated image)    │
+                       │   - Writes evaluation_report.json        │
+                       └────────────────────┬─────────────────────┘
+                                            ▼
+                       ┌──────────────────────────────────────────┐
+                       │   Export + Attestation + provenance.db   │
+                       └──────────────────────────────────────────┘
 ```
-                           ┌─────────────────────────┐
-                           │     preflight-check     │
-                           │ (Verify DB & LLM Health)│
-                           └────────────┬────────────┘
-                                        │
-            ┌───────────────────────────┼───────────────────────────┐
-            ▼                           ▼                           ▼
-┌───────────────────────┐   ┌───────────────────────┐   ┌───────────────────────┐
-│ task-local_jabuti_000 │   │ task-local_jabuti_001 │   │ task-local_jabuti_068 │
-│  (run_single_task.py) │   │  (run_single_task.py) │   │  (run_single_task.py) │
-└───────────┬───────────┘   └───────────┬───────────┘   └───────────┬───────────┘
-            │                           │                           │
-            └───────────────────────────┼───────────────────────────┘
-                                        ▼
-                           ┌─────────────────────────┐
-                           │       evaluation        │
-                           │  (evaluate_jabuti.py)   │
-                           └─────────────────────────┘
-```
 
-Each task activity writes standardized artifacts to `/shared/output/<model>/<task_id>/`:
-- `result.csv`: Prediction table in RFC 4180 CSV format.
-- `trajectory.json`: Step-by-step ReAct cognitive trace.
-- `metrics.json`: Decomposed wall-clock latencies (`t_total_ms`, `t_llm_ms`, `t_db_ms`), token usage, and `export_syntax` (`COPY_TO_STDOUT` vs. `PSQL_PLAIN`).
-- `task_provenance.json`: W3C PROV-JSON lineage graph.
+### Core Guarantees
+- **Gold isolation**: Prediction containers run from the `benchmark-prediction` Docker target (`pilot_images/Dockerfile`), which strips `gold_sql` and never includes `evaluation/gold/`. Only the separate `benchmark-evaluation` image contains gold CSVs.
+- **Database isolation**: Prediction containers connect as `pilot_reader` (read-only role with `statement_timeout`) against a disposable PostgreSQL container restored specifically for the run. Your standing `jabuti-postgres` database is never touched.
+- **Secret isolation**: Cloud LLM API keys are never written to workflow YAMLs, container images, or export folders. They are injected into a `root:root 0400` config inside the AkôFlow daemon container and deleted during teardown.
+- **Strict outcome separation**:
+  - `completed` / `benchmark_failure` (e.g., max steps reached, no valid CSV): writes `receipt.json` and exits `0` so peer lanes and the final evaluator still run with a full denominator.
+  - `infrastructure_failure` (e.g., DB unreachable, HTTP 401/403, exhausted 429 retries): writes `failure.json` and exits `1` so AkôFlow records a real infrastructure failure rather than a silent 0% score.
 
 ---
 
-## 2. Remote Server Setup (AkôFlow Engine, PostgreSQL & Images)
+## 2. Recommended Path: One-Command Execution
 
-### 2.1 Provision the JABUTI-SQL Analytical Database (`jabuti-postgres`)
+For almost all experiments, use the top-level orchestrator `methods/spider-agent-jabuti/run_akoflow_benchmark.py` from the repository root:
 
-1. Create the shared Docker bridge network `spider-net` and launch the PostgreSQL 16 container:
-   ```bash
-   cd methods/spider-agent-jabuti/jabuti_db
-   docker compose up -d
-   docker compose ps
-   ```
+```bash
+export GEMINI_API_KEY="your-key-here"
 
-2. Load the JABUTI-SQL schema and data dump:
-   ```bash
-   python3 load_dump.py --host localhost --port 5432
-   # Add --full if loading the 143M-row instituicao_estoca_produto table
-   cd ..
-   ```
+# 6-task parallel run (W=3) on core14
+./spider-env/bin/python methods/spider-agent-jabuti/run_akoflow_benchmark.py \
+  --provider gemini \
+  --model gemini-3.1-flash-lite \
+  --instances 0-5 \
+  --concurrency 3 \
+  --output methods/spider-agent-jabuti/output/gemini-parallel6
 
-3. **(Recommended for Parallel Sweeps)** Provision a read-only PostgreSQL role so concurrent agent containers cannot accidentally mutate or drop tables:
-   ```bash
-   docker exec -i jabuti-postgres psql -U postgres -d jabuti_sql <<'SQL'
-   DO $$
-   BEGIN
-     IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'jabuti_reader') THEN
-       CREATE ROLE jabuti_reader WITH LOGIN PASSWORD 'spider_readonly';
-     END IF;
-   END
-   $$;
-   GRANT CONNECT ON DATABASE jabuti_sql TO jabuti_reader;
-   GRANT USAGE ON SCHEMA public TO jabuti_reader;
-   GRANT SELECT ON ALL TABLES IN SCHEMA public TO jabuti_reader;
-   ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO jabuti_reader;
-   ALTER ROLE jabuti_reader SET default_transaction_read_only = on;
-   SQL
-   ```
+# 54-task core14 sweep (W=4)
+./spider-env/bin/python methods/spider-agent-jabuti/run_akoflow_benchmark.py \
+  --provider gemini \
+  --model gemini-3.1-flash-lite \
+  --instances core14 \
+  --profile core14 \
+  --concurrency 4 \
+  --output methods/spider-agent-jabuti/output/gemini-core14
 
-### 2.2 Build the Task Sandbox & Runner Docker Images
+# 69-task full15 sweep (includes the 15 stock tasks; keeps DB for reuse across models)
+./spider-env/bin/python methods/spider-agent-jabuti/run_akoflow_benchmark.py \
+  --provider gemini \
+  --model gemini-3.1-flash-lite \
+  --instances all \
+  --profile full15 \
+  --concurrency 4 \
+  --keep-db \
+  --output methods/spider-agent-jabuti/output/gemini-full69
+```
 
-1. **Inner Task Sandbox Image (`spider_agent_jabuti-image`)** — spawned dynamically per task (`spider-jabuti-<model>-<task_id>-<uuid>`):
-   ```bash
-   cd methods/spider-agent-jabuti
-   docker build -t spider_agent_jabuti-image spider_agent/images/spider_agent_jabuti-image/
-   ```
-
-2. **Outer AkôFlow Activity Runner Image (`spider-agent-runner:latest`)** — executes `run_single_task.py` and `evaluate_jabuti.py` inside AkôFlow activities:
-   ```bash
-   docker build -t spider-agent-runner:latest -f - . <<'DOCKERFILE'
-   FROM python:3.11-slim
-   RUN apt-get update && apt-get install -y --no-install-recommends \
-       postgresql-client curl docker.io ca-certificates \
-       && rm -rf /var/lib/apt/lists/*
-   WORKDIR /app
-   COPY requirements.txt .
-   RUN pip install --no-cache-dir -r requirements.txt pandas psycopg2-binary
-   COPY . /app
-   DOCKERFILE
-   ```
-   > **Note on Docker-Out-of-Docker (DooD)**: Because `run_single_task.py` spawns an isolated `spider_agent_jabuti-image` sandbox container via the Docker SDK, AkôFlow activity containers running `spider-agent-runner:latest` must mount the host Docker socket (`/var/run/docker.sock:/var/run/docker.sock`) and share `/shared/output` at the identical host path `/shared/output`.
-
-### 2.3 Deploy the AkôFlow Engine & Provenance Metadata Store
-
-1. Start AkôFlow's internal PostgreSQL provenance database (separate from `jabuti-postgres` or hosted in a dedicated `akoflow_prov` database):
-   ```bash
-   docker run -d \
-     --name akoflow-postgres \
-     --network spider-net \
-     -e POSTGRES_DB=akoflow_prov \
-     -e POSTGRES_USER=akoflow \
-     -e POSTGRES_PASSWORD=akoflow_secret \
-     -p 5433:5432 \
-     -v akoflow_pgdata:/var/lib/postgresql/data \
-     postgres:16-alpine
-   ```
-
-2. Configure and launch the AkôFlow Server daemon (`akoflow-server`):
-   ```bash
-   export AKOFLOW_DB_DSN="postgres://akoflow:akoflow_secret@localhost:5433/akoflow_prov?sslmode=disable"
-   export AKOFLOW_RUNTIME="docker"   # or "kubernetes" / "singularity" depending on cluster
-   export AKOFLOW_LISTEN_ADDR="0.0.0.0:8080"
-
-   # Start the AkôFlow orchestrator service
-   akoflow-server --port 8080 --db-dsn "$AKOFLOW_DB_DSN"
-   ```
-
-3. Configure the LLM Inference Endpoint (Ollama or vLLM):
-   - **Ollama (parallel worker pool)**:
-     ```bash
-     export OLLAMA_HOST="0.0.0.0:11434"
-     export OLLAMA_NUM_PARALLEL=8
-     ollama serve &
-     ollama pull qwen2.5-coder:32b
-     ```
-   - **vLLM (OpenAI-compatible server)**:
-     ```bash
-     vllm serve Qwen/Qwen2.5-Coder-32B-Instruct --port 8000 --max-num-seqs 16
-     ```
+`run_akoflow_benchmark.py` runs every stage below automatically—including stock-task profile validation, cached image builds, Postgres restore, 16-check security + concurrency probes, DAG submission, native export, attestation, SQLite ingestion (`provenance.db`), and `try/finally` teardown.
 
 ---
 
-## 3. Shared Volume Mounting (`/shared/output`)
+## 3. Manual Step-by-Step Operator Path
 
-All AkôFlow task activities and the final `evaluation` activity read and write artifacts under `/shared/output`.
+Use the manual stages below when debugging an individual stage, inspecting generated YAMLs, or integrating with a custom orchestration wrapper. Run all commands from the **repository root**.
 
-### 3.1 Single-Node Remote Server Preparation
-Create `/shared/output` on the remote host with permissions accessible to the Docker daemon and runner containers:
-```bash
-sudo mkdir -p /shared/output
-sudo chown -R "$USER:$USER" /shared/output
-sudo chmod -R 775 /shared/output
-```
-
-### 3.2 Option A: NFSv4 Shared Mount (Multi-Node Cluster / Worker Pool)
-When AkôFlow dispatches activities across multiple worker nodes:
-
-1. **On the NFS Server (Storage Host `10.0.0.10`)**:
-   ```bash
-   sudo apt-get update && sudo apt-get install -y nfs-kernel-server
-   sudo mkdir -p /srv/nfs/jabuti_output
-   sudo chown nobody:nogroup /srv/nfs/jabuti_output
-   sudo chmod 777 /srv/nfs/jabuti_output
-
-   echo "/srv/nfs/jabuti_output 10.0.0.0/24(rw,sync,no_subtree_check,no_root_squash)" | sudo tee -a /etc/exports
-   sudo exportfs -ra
-   sudo systemctl enable --now nfs-kernel-server
-   ```
-
-2. **On Every AkôFlow Worker Node & Client**:
-   ```bash
-   sudo apt-get update && sudo apt-get install -y nfs-common
-   sudo mkdir -p /shared/output
-   sudo mount -t nfs4 10.0.0.10:/srv/nfs/jabuti_output /shared/output
-
-   # Persist across reboots in /etc/fstab:
-   echo "10.0.0.10:/srv/nfs/jabuti_output /shared/output nfs4 defaults,_netdev 0 0" | sudo tee -a /etc/fstab
-   ```
-
-### 3.3 Option B: SSHFS Mount (Local Workstation ↔ Remote Server Inspection)
-To inspect `/shared/output` and run `verify_akoflow_run.py` directly from your local workstation without manually copying files:
+### Step 1: Build Isolated Prediction & Evaluation Images
 
 ```bash
-# On local workstation (macOS / Linux):
-sudo mkdir -p /shared/output
-sudo chown "$USER" /shared/output
+docker build --target benchmark-prediction \
+  -t jabuti-benchmark-prediction:local \
+  -f methods/spider-agent-jabuti/akoflow/pilot_images/Dockerfile .
 
-sshfs -o reconnect,ServerAliveInterval=15,ServerAliveCountMax=3 \
-    user@remote-akoflow-server:/shared/output /shared/output
+docker build --target benchmark-evaluation \
+  -t jabuti-benchmark-evaluation:local \
+  -f methods/spider-agent-jabuti/akoflow/pilot_images/Dockerfile .
 ```
-To unmount when finished:
+
+### Step 2: Provision Disposable Tuned PostgreSQL (`operator/restore.py`)
+
 ```bash
-umount /shared/output   # or: fusermount -u /shared/output on Linux
+export GEMINI_API_KEY="your-key-here"
+
+./spider-env/bin/python methods/spider-agent-jabuti/akoflow/operator/restore.py \
+  --profile core14 \
+  --mode benchmark \
+  --shm-size 512m \
+  --statement-timeout 30s \
+  --llm-api-key-env GEMINI_API_KEY
 ```
+- Use `--profile full15 --statement-timeout 60s` when running any of the 15 stock tasks (`009–011`, `024–026`, `030–035`, `066–068`).
+- `restore.py` starts a disposable `postgres:16-alpine` container (`shared_buffers=512MB`, `work_mem=16MB`, `max_connections=100`, `max_parallel_workers=4`, `max_parallel_workers_per_gather=1`), runs `ANALYZE`, provisions `pilot_reader`, and writes connection metadata + `schema_fingerprint`.
+
+### Step 3: Run Security & Concurrency Probes (`operator/probes.py`)
+
+```bash
+./spider-env/bin/python methods/spider-agent-jabuti/akoflow/operator/probes.py \
+  --concurrency 6
+```
+This runs 16 route/auth/write/timeout assertions across both network routes plus a 6-way concurrent read-only query probe, then installs the `root:root 0400` connection config inside the AkôFlow daemon container (`akoflow-desktop-akoflow-1`).
+
+### Step 4: Generate the Parallel Benchmark DAG (`generate_akoflow_workflow.py --benchmark-dag`)
+
+```bash
+./spider-env/bin/python methods/spider-agent-jabuti/akoflow/generate_akoflow_workflow.py \
+  --benchmark-dag \
+  --provider gemini \
+  --model gemini-3.1-flash-lite \
+  --instances 0-5 \
+  --prediction-image jabuti-benchmark-prediction:local \
+  --evaluation-image jabuti-benchmark-evaluation:local \
+  --sql-config-path /etc/akoflow/jabuti-benchmark-connection.json \
+  --output_yaml /tmp/jabuti-benchmark-dag.yaml
+```
+*(Match `--sql-config-path` to the daemon config path printed by `probes.py`. Default per-container memory limit with `--benchmark-dag` is `512Mi`.)*
+
+### Step 5: Submit, Schedule, Export & Attest (`submit_benchmark.py`)
+
+```bash
+./spider-env/bin/python methods/spider-agent-jabuti/akoflow/submit_benchmark.py \
+  --workflow /tmp/jabuti-benchmark-dag.yaml \
+  --concurrency 3 \
+  --export_dir methods/spider-agent-jabuti/output/manual-gemini-6 \
+  --deadline 3600
+```
+`submit_benchmark.py`:
+- Validates that `concurrency * container_memory_limit` fits within AkôFlow Desktop's allocatable memory.
+- Assigns prediction activities round-robin across `core-0 .. core-(W-1)` lanes, followed by the fan-in `evaluate-benchmark` activity.
+- Polls AkôFlow Desktop until completion, exports the full native run archive, and writes `attestation.json` (including `max_observed_concurrency`, `overlap_seconds`, `producer_makespan_sec`, and `parallel_speedup`).
+
+### Step 6: Ingest into SQLite Provenance Store
+
+```bash
+./spider-env/bin/python methods/spider-agent-jabuti/provenance/ingest_provenance_sqlite.py \
+  --results_dir methods/spider-agent-jabuti/output/manual-gemini-6
+```
+
+### Step 7: Tear Down Disposable Resources
+
+When finished (if you ran manually rather than via `run_akoflow_benchmark.py`), remove the disposable Postgres container, its Docker bridge network, and the `0400` config file inside the AkôFlow daemon container.
 
 ---
 
-## 4. Generating & Submitting the Workflow YAML
+## 4. Concurrency & Resource Sizing
 
-### 4.1 Generate the AkôFlow Workflow Specification
-Use `generate_akoflow_workflow.py` to generate either a 3-task smoke test workflow or the full 69-task benchmark sweep:
-
-```bash
-cd methods/spider-agent-jabuti
-
-# 1. Generate 3-instance smoke test DAG (tasks 000, 001, 002)
-python3 generate_akoflow_workflow.py \
-    --model qwen2.5-coder:32b \
-    --instances 0,1,2 \
-    --output_yaml akoflow/workflow_smoke.yaml
-
-# 2. Generate full 69-instance benchmark DAG (tasks 000..068)
-python3 generate_akoflow_workflow.py \
-    --model qwen2.5-coder:32b \
-    --instances all \
-    --output_yaml akoflow/workflow_jabuti.yaml
-```
-
-### 4.2 Submit via AkôFlow CLI
-```bash
-# Submit the 3-task smoke test workflow
-akoflow apply -f akoflow/workflow_smoke.yaml
-
-# Or submit the full 69-task workflow
-akoflow apply -f akoflow/workflow_jabuti.yaml
-```
-
-### 4.3 Submit via AkôFlow REST API
-If submitting directly over HTTP to the AkôFlow server (`http://remote-akoflow-server:8080`):
-```bash
-curl -X POST http://remote-akoflow-server:8080/workflows/ \
-    -H "Content-Type: application/x-yaml" \
-    --data-binary @akoflow/workflow_smoke.yaml
-```
+Measured on macOS Apple Silicon (Docker Desktop VM: 7.75 GiB RAM; AkôFlow Desktop allocatable pool: 12 cores, **5.42 GiB** RAM):
+- **Per-container memory**: Prediction containers peak around ~135 MiB live; `--benchmark-dag` defaults to `memoryLimit: "512Mi"`, allowing up to `W = 10` concurrent containers locally (the legacy `2Gi` limit capped concurrency at `W = 2`).
+- **Recommended local concurrency**:
+  - **`W = 3–4`** for smoke tests and medium sweeps.
+  - **`W = 4–6`** for 54-task (`core14`) or 69-task (`full15`) sweeps.
+- **Primary bottleneck**: Cloud LLM provider rate limits (RPM / TPM), not PostgreSQL (observed DB duty cycle is ~0.5%–2% of wall time). If a provider returns HTTP 429, `models.py` performs `Retry-After`-aware jittered backoff automatically, or you can reduce `--concurrency`.
+- **Remote Linux / AMD64**: Current verified runs were executed locally on Apple Silicon ARM64. Remote Linux execution has not yet been qualified end-to-end.
 
 ---
 
-## 5. Monitoring Execution & Pulling Provenance Graphs
+## 5. Troubleshooting
 
-### 5.1 Monitor Workflow & Activity Progress
-```bash
-# Check overall workflow status via CLI
-akoflow get workflows -n escience-jabuti
+| Symptom | Likely Cause & Fix |
+| --- | --- |
+| Runner refuses `core14` with stock-task error | You selected one of the 15 stock tasks (`009–011`, `024–026`, `030–035`, `066–068`) with `--profile core14`. Either use `--instances core14` (54 tasks) or switch to `--profile full15`. |
+| AkôFlow daemon unreachable / auth error | Verify `docker ps` shows `akoflow-desktop-akoflow-1` healthy. Pass `--daemon <name>` if your container has a different name. |
+| Memory budget rejected by `submit_benchmark.py` | `concurrency * memoryLimit` exceeds AkôFlow Desktop's allocatable memory (~5.42 GiB). Lower `--concurrency` or keep the `512Mi` default. |
+| Repeated HTTP 429 rate-limit errors | Provider TPM/RPM quota saturated. Lower `--concurrency` (e.g. from `6` to `3`). |
+| HTTP 401 / 402 / 403 / 404 from LLM provider | Check your exported API key env var, billing/quota status, and exact `--model` identifier for that provider. |
+| Need low-level AkôFlow Desktop REST details | See [`docs/recovery/akoflow-api.md`](../../../docs/recovery/akoflow-api.md). |
 
-# Inspect individual activity statuses (preflight-check, task-local_jabuti_XXX, evaluation)
-akoflow get activities -n escience-jabuti -w jabuti-sql-benchmark-qwen2.5-coder-32b
+---
 
-# Stream logs for a specific task activity
-akoflow logs -n escience-jabuti task-local_jabuti_000
+## 6. Deprecated Legacy DooD / `/shared/output` Architecture
 
-# Or poll status via REST API
-curl -s http://remote-akoflow-server:8080/workflows/escience-jabuti/jabuti-sql-benchmark-qwen2.5-coder-32b | python3 -m json.tool
-```
+> **DEPRECATED — Do not use for new experiments.**
+> The earlier design used `spider-agent-runner:latest` + `run_single_task.py` inside AkôFlow activities, mounting `/var/run/docker.sock` (Docker-out-of-Docker) and a global `/shared/output` volume (with static YAMLs `workflow_jabuti.yaml` / `workflow_smoke.yaml` and `verify_akoflow_run.py`).
 
-### 5.2 Run the Verification Harness (`verify_akoflow_run.py`)
-Once the workflow finishes, run `verify_akoflow_run.py` against the output directory to validate artifact integrity (`result.csv`, `metrics.json`, `task_provenance.json`), aggregate decomposed latencies ($T_{LLM}$ vs. $T_{DB}$), and optionally cross-check AkôFlow's `/provenance/` REST endpoint:
+Recovery investigations (documented in [`docs/recovery/README.md`](../../../docs/recovery/README.md)) confirmed multiple critical defects in that legacy path:
+1. Cross-namespace sibling bind-mount failures (`docker exit 125`) and missing Docker socket in stock AkôFlow activity containers.
+2. Concurrent writer races on shared `<model>/<task_id>/` paths without attempt identity.
+3. Gold-data exposure in cached runner images.
+4. Bypassing AkôFlow's native workspace observation and artifact transfer.
 
-```bash
-# Local / Shared Volume Verification (3-instance smoke test):
-python3 methods/spider-agent-jabuti/akoflow/verify_akoflow_run.py \
-    --results_dir /shared/output/qwen2.5-coder:32b \
-    --expected_tasks 0,1,2 \
-    --output_json /shared/output/qwen2.5-coder:32b/verification_report.json
-
-# Full Verification + Remote AkôFlow /provenance/ API Cross-Check:
-python3 methods/spider-agent-jabuti/akoflow/verify_akoflow_run.py \
-    --results_dir /shared/output/qwen2.5-coder:32b \
-    --expected_tasks all \
-    --akoflow_api_url http://remote-akoflow-server:8080 \
-    --workflow_name jabuti-sql-benchmark-qwen2.5-coder-32b \
-    --namespace escience-jabuti \
-    --require_api \
-    --output_json /shared/output/qwen2.5-coder:32b/verification_report.json
-```
-
-### 5.3 Pull Final Provenance Graphs & Evaluation Reports
-
-1. **Pull AkôFlow Engine-Level Provenance Record**:
-   ```bash
-   curl -s "http://remote-akoflow-server:8080/provenance/?namespace=escience-jabuti&workflow=jabuti-sql-benchmark-qwen2.5-coder-32b" \
-       -o /shared/output/qwen2.5-coder:32b/akoflow_engine_provenance.json
-   ```
-
-2. **Sync Full Artifact Bundle to Local Workstation (if not using SSHFS)**:
-   ```bash
-   rsync -avzP user@remote-akoflow-server:/shared/output/qwen2.5-coder:32b/ \
-       ./output/akoflow_remote_qwen2.5-coder_32b/
-   ```
-
-3. **Inspect Stratified Accuracy Report**:
-   The final `evaluation` activity automatically generates `/shared/output/<model>/evaluation_report.json` with overall accuracy, per-difficulty accuracy (`simple`, `medium`, `hard`), per-persona accuracy, and semantic group consistency.
-
-### 5.4 Ingest & Query Provenance via SQLite (`ingest_provenance_sqlite.py`)
-To query the collected W3C PROV records, decomposed latencies ($T_{LLM}$ vs $T_{DB}$), and ReAct cognitive trajectories using relational SQL without contaminating the analytical database:
-
-```bash
-# Ingest into <results_dir>/provenance.db and print instant summary:
-python3 methods/spider-agent-jabuti/ingest_provenance_sqlite.py \
-    --results_dir /shared/output/qwen2.5-coder:32b \
-    --query "SELECT * FROM v_persona_summary;"
-```
-Analytical views created: `v_persona_summary`, `v_difficulty_summary`, and `v_sql_actions`.
-
-
+Those legacy files remain in the repository only for historical reproducibility and unit test coverage. Always use `run_akoflow_benchmark.py` (or the `--benchmark-dag` manual path in Section 3) for new runs.

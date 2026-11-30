@@ -1,481 +1,288 @@
 # Spider-Agent-JABUTI
 
-## Current local AkôFlow entry points
-
-Start with the [Desktop API guide](../../docs/recovery/akoflow-api.md) to submit a deterministic workflow. The [live runbook](../../docs/recovery/local-live-runbook.md) covers the separate task-016 prediction profile and its disposable reader. Use the pilot flags and image targets in those guides. The general workflow generator described below retains its earlier execution path. [Verified 32B retry](../../docs/recovery/live-32b-task016-reader-retry.md) · [Independent score](../../docs/recovery/task016-evaluator-verification.json)
-
-An autonomous agent framework adapted from Spider 2.0 to evaluate LLMs on the **JABUTI-SQL** benchmark in isolated Docker environments.
+An autonomous text-to-SQL agent framework adapted from Spider 2.0 to evaluate Large Language Models on the **JABUTI-SQL** Brazilian healthcare PostgreSQL benchmark, orchestrated as a parallel scientific workflow in **AkôFlow**.
 
 ---
 
-## 📌 Overview
+## Overview
 
-**Spider-Agent-JABUTI** brings the agentic execution paradigm of Spider 2.0 to the **JABUTI-SQL** Brazilian healthcare database benchmark. JABUTI-SQL features complex real-world healthcare data stored in PostgreSQL, with 69 natural language tasks in Brazilian Portuguese asked across three distinct personas.
+**JABUTI-SQL** contains **69** natural-language tasks in Brazilian Portuguese asked across three distinct personas (`Cidadã Leiga`, `Analista de Dados em Saúde`, and `Médico Gestor Hospitalar`) over a real-world Brazilian healthcare PostgreSQL schema (15 base tables + materialized views).
 
-### Key Capabilities
-- **PostgreSQL Native Support**: Runs queries directly against a standing PostgreSQL container (`jabuti-postgres`) loaded with the full schema and data.
-- **Dockerized Agent Execution**: Each task runs inside an isolated container (`spider_agent_jabuti-image`) connected via a shared bridge network (`spider-net`).
-- **Atomic Single-Task & AkôFlow DAG Orchestration**: Supports both sequential batch runs (`run.py`) and atomic container-isolated single-task runs (`run_single_task.py`) orchestrated as parallel fan-out/fan-in workflows via **AkôFlow** (`generate_akoflow_workflow.py`).
-- **W3C PROV-DM Scientific Provenance & Telemetry**: Automatically records decomposed latencies (`t_llm_ms`, `t_db_ms`, `t_total_ms`), token usage, SQL export tool adherence (`COPY_TO_STDOUT` vs. `PSQL_PLAIN`), and W3C PROV-JSON lineage graphs (`task_provenance.json`).
-- **Queryable SQLite Provenance Store (`ingest_provenance_sqlite.py`)**: Consolidates scattered task provenance JSON files and ReAct trajectories into a self-contained, relational SQLite database (`provenance.db`) with analytical views for instant SQL querying without contaminating the domain PostgreSQL instance.
-- **Large-Table Awareness**: Tailored system prompts and materialized views to handle high-cardinality tables safely (such as `instituicao_estoca_produto` with 143M+ rows).
-- **Stratified & Semantic Consistency Evaluation**: Measures overall execution accuracy, per-difficulty accuracy, per-persona accuracy, and semantic consistency (whether an agent answers all 3 persona phrasings of the same underlying inquiry).
+**Spider-Agent-JABUTI** runs each benchmark task inside an AkôFlow-scheduled container with:
+- **Strict isolation**: Each prediction task gets its own private workspace, a sandboxed tool process, and a read-only PostgreSQL role (`pilot_reader`). Gold answers are never present in the prediction image.
+- **No Docker socket or `/shared/output`**: AkôFlow Desktop (`v1.0.36`) schedules prediction containers directly and transfers completed artifacts natively to a separate evaluator container.
+- **Parallel execution**: Up to `W` concurrent prediction lanes (typically `W = 3–6` locally) feeding into a single canonical scoring fan-in activity.
+- **Full scientific provenance**: Every run exports per-task receipts, decomposed latencies (`t_llm_ms`, `t_db_ms`), ReAct trajectories, AkôFlow engine provenance, canonical scores, and a queryable SQLite database (`provenance.db`).
 
 ---
 
-## 🏗️ Architecture
-
-```
-                               ┌──────────────────────────────────────────────────────────┐
-                               │                    Docker Network                        │
-                               │                     (spider-net)                         │
-                               │                                                          │
-  ┌───────────────────────┐    │  ┌───────────────────────┐      ┌─────────────────────┐  │
-  │     Host Runner       │    │  │   Agent Container     │      │  PostgreSQL Server  │  │
-  │      (run.py)         │───▶│  │ (spider_agent_jabuti) │─────▶│  (jabuti-postgres)  │  │
-  │                       │    │  │                       │ psql │  Database:          │  │
-  │  - Orchestration      │    │  │  - Bash/psql action   │      │  jabuti_sql         │  │
-  │  - Trajectory logging │    │  │  - Schema & DDL       │      │  (15 tables)        │  │
-  └──────────┬────────────┘    │  └───────────────────────┘      └─────────────────────┘  │
-             │                 └──────────────────────────────────────────────────────────┘
-             ▼
-  ┌───────────────────────┐
-  │   LLM Service         │
-  │ - Ollama (local)      │
-  │ - OpenAI / Groq / etc.│
-  └───────────────────────┘
-```
-
----
-
-## 📂 Directory Layout
-
-```
-methods/spider-agent-jabuti/
-├── README.md                          # Main documentation and workflow guide
-├── SMOKE_TEST_INSTRUCTIONS.md         # Detailed smoke test walkthrough
-├── requirements.txt                   # Host Python environment dependencies
-│
-├── 🚀 CORE EXECUTION & EVALUATION
-│   ├── run.py                         # Benchmark runner and container orchestrator
-│   ├── run_single_task.py             # Atomic single-task runner with W3C PROV & metrics
-│   ├── setup_jabuti.py                # Benchmark setup and gold standard generation
-│   ├── evaluate_jabuti.py             # Ground truth evaluation and stratified scoring
-│   └── get_jabuti_submission_data.py  # Result extractor for predictions
-│
-├── 🗄️ provenance/                      # Queryable SQLite Provenance & Analytical Store
-│   ├── README.md                      # Guide to SQLite store, schema, views, and queries
-│   ├── ingest_provenance_sqlite.py    # Ingests W3C PROV-JSON & ReAct traces into SQLite
-│   ├── provenance_queries.py          # 18-query analytical catalog (CLI + Python module)
-│   └── provenance_queries.sql         # Standalone SQL catalog for DBeaver / TablePlus / SQLite
-│
-├── 🌊 akoflow/                        # AkôFlow Distributed Workflow Orchestration
-│   ├── README_AKOFLOW.md              # Step-by-step remote AkôFlow deployment & execution guide
-│   ├── generate_akoflow_workflow.py   # AkôFlow parallel DAG YAML generator
-│   ├── verify_akoflow_run.py          # Artifact, latency & W3C PROV verification harness
-│   ├── workflow_jabuti.yaml           # Full 69-task parallel DAG specification
-│   └── workflow_smoke.yaml            # 3-task smoke test DAG specification
-│
-├── 🧪 tests/                          # Automated Unit & Integration Test Suite
-│   ├── __init__.py
-│   ├── test_provenance.py             # Unit tests for provenance, telemetry & single-task runner
-│   ├── test_generate_akoflow_workflow.py # Unit tests for AkôFlow workflow generator
-│   ├── test_verify_akoflow_run.py     # Unit tests for AkôFlow run & provenance verifier
-│   ├── test_ingest_provenance_sqlite.py  # Unit tests for SQLite provenance ingestion
-│   └── test_provenance_queries.py     # Unit tests for provenance query catalog
-│
-├── 🐘 jabuti_db/                      # Database Infrastructure
-│   ├── docker-compose.yml             # Standing PostgreSQL service
-│   └── load_dump.py                   # Schema and dump loader
-│
-├── 🤖 spider_agent/                   # Core Agent Package
-│   ├── agent/                         # ReAct agent loop, models, action space, prompts
-│   ├── configs/                       # Configuration utilities
-│   ├── controllers/                   # Execution controllers
-│   ├── envs/                          # Gym environment abstraction for Docker
-│   └── images/
-│       └── spider_agent_jabuti-image/ # Dockerfile and init script for agent container
-│
-└── 📁 DATA & RUNTIME ARTIFACTS
-    ├── examples/                      # Task definitions and runtime folders
-    │   ├── jabuti.jsonl               # 69 task metadata records
-    │   └── local_jabuti_000/ ... 068/ # Per-task runtime folders (DDL, task README)
-    ├── evaluation/
-    │   ├── gold/                      # Reference CSVs (ground truth)
-    │   └── predictions/               # Extracted prediction outputs
-    ├── output/                        # Raw trajectories and agent results
-    └── logs/                          # Execution logs
-```
-
----
-
-## 🚀 Quickstart
+## Quickstart (Verified AkôFlow Pipeline)
 
 ### 1. Prerequisites
-- **Docker Desktop** installed and running.
-- Python 3.10+ (or activate `./spider-env`).
-- LLM backend available (e.g. Ollama running locally at `localhost:11434` or an API key for cloud providers).
 
-Install Python dependencies:
+- **Docker Desktop** running (tested on macOS Apple Silicon; Docker VM with ~8 GiB RAM).
+- **AkôFlow Desktop** (`akoflow/daemon:v1.0.36`, default container name `akoflow-desktop-akoflow-1`) running.
+- **Python 3.10+** environment at `./spider-env` (from the repository root) with dependencies from `requirements.txt`.
+- **Base Docker images** cached locally (`python:3.11-slim` and `postgres:16-alpine`).
+- **LLM credentials** exported in your shell (for cloud providers) or a local Ollama server.
+
+> **Never pass raw API keys on the command line.** Export your key in an environment variable (e.g. `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENAI_API_KEY`). The runner copies only the referenced secret into a `root:root 0400` config inside the AkôFlow daemon and removes it automatically in its `finally` teardown block.
+
+### 2. Run a Benchmark with One Command (`run_akoflow_benchmark.py`)
+
+Run from the **repository root**:
+
 ```bash
-pip install -r requirements.txt
+# 1. Zero-token end-to-end verification (6 tasks, 3 concurrent lanes)
+./spider-env/bin/python methods/spider-agent-jabuti/run_akoflow_benchmark.py \
+  --provider scripted-sql \
+  --model fixture:benchmark-sql \
+  --instances 0-5 \
+  --concurrency 3 \
+  --output methods/spider-agent-jabuti/output/smoke-scripted-6
+
+# 2. Live 6-task parallel run with Gemini (3 concurrent lanes)
+export GEMINI_API_KEY="your-key-here"
+./spider-env/bin/python methods/spider-agent-jabuti/run_akoflow_benchmark.py \
+  --provider gemini \
+  --model gemini-3.1-flash-lite \
+  --instances 0-5 \
+  --concurrency 3 \
+  --output methods/spider-agent-jabuti/output/gemini-3.1-flash-lite-6tasks
+
+# 3. Full core14 sweep (all 54 non-stock tasks, 4 concurrent lanes)
+./spider-env/bin/python methods/spider-agent-jabuti/run_akoflow_benchmark.py \
+  --provider gemini \
+  --model gemini-3.1-flash-lite \
+  --instances core14 \
+  --profile core14 \
+  --concurrency 4 \
+  --output methods/spider-agent-jabuti/output/gemini-3.1-flash-lite-core14
+
+# 4. Full 69-task sweep including the 15 stock tasks (requires --profile full15)
+./spider-env/bin/python methods/spider-agent-jabuti/run_akoflow_benchmark.py \
+  --provider gemini \
+  --model gemini-3.1-flash-lite \
+  --instances all \
+  --profile full15 \
+  --concurrency 4 \
+  --keep-db \
+  --output methods/spider-agent-jabuti/output/gemini-3.1-flash-lite-full69
 ```
+
+**Reusing a restored database across multiple models (`--keep-db` / `--reuse-db`):**
+When benchmarking several models on `full15` (whose 135M-row stock table takes longer to restore), pass `--keep-db` on the first run. It writes `<output>/operator-metadata/db-state.json`, which subsequent runs can reuse:
+```bash
+./spider-env/bin/python methods/spider-agent-jabuti/run_akoflow_benchmark.py \
+  --provider groq \
+  --model llama-3.3-70b-versatile \
+  --instances all \
+  --profile full15 \
+  --concurrency 4 \
+  --reuse-db methods/spider-agent-jabuti/output/gemini-3.1-flash-lite-full69/operator-metadata/db-state.json \
+  --output methods/spider-agent-jabuti/output/llama-3.3-70b-full69
+```
+*(Remember to remove the kept disposable Postgres container and network when your sweep is finished.)*
+
+### 3. What `run_akoflow_benchmark.py` Does Automatically
+
+1. **Validates inputs & task profile**: Refuses to run any of the 15 stock tasks (`009–011`, `024–026`, `030–035`, `066–068`) against `--profile core14` so you never get silent empty-table false negatives.
+2. **Builds isolated Docker images** (cached by content):
+   - `benchmark-prediction` target (contains `spider_agent` + stripped task prompts, **zero gold files**).
+   - `benchmark-evaluation` target (contains canonical evaluator + frozen gold CSVs).
+3. **Provisions a disposable tuned PostgreSQL 16 database** (`akoflow/operator/restore.py`): Loads `core14` (~15 s) or `full15`, creates the read-only `pilot_reader` role with `statement_timeout`, and runs `ANALYZE`.
+4. **Runs security & concurrency probes** (`akoflow/operator/probes.py`): Verifies 16 route/auth/write/timeout assertions plus a `W=6` concurrent read-only query probe, then installs the `root:root 0400` connection config into the AkôFlow daemon.
+5. **Generates & submits the parallel DAG** (`akoflow/generate_akoflow_workflow.py --benchmark-dag` + `akoflow/submit_benchmark.py`): Schedules `predict-<task_id>` activities across `W` concurrent lanes (`512Mi` per container) and fans them into `evaluate-benchmark`.
+6. **Exports evidence & ingests SQLite provenance**: Saves the native AkôFlow export, `attestation.json`, `evaluation_report.json`, and ingests everything into `<output>/provenance.db` (unless `--no-ingest` is passed).
+7. **Cleans up**: Tears down the disposable database container, bridge network, and daemon config in a `finally` block (unless `--keep-db` is set).
 
 ---
 
-### 2. Database Setup
+## Supported Providers & Model Configuration
 
-Navigate to `jabuti_db/` and start the standing PostgreSQL container:
-```bash
-cd jabuti_db
-docker compose up -d
-docker compose ps
-```
+| `--provider` | Default Host Env Var | Default Endpoint | Notes |
+| --- | --- | --- | --- |
+| `gemini` | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions` | First-class support; handles list-wrapped error bodies and HTTP 429 backoff. |
+| `groq` | `GROQ_API_KEY` | `https://api.groq.com/openai/v1/chat/completions` | OpenAI-compatible; subject to per-minute TPM limits. |
+| `openai` | `OPENAI_API_KEY` | `https://api.openai.com/v1/chat/completions` | Standard OpenAI chat completions. |
+| `deepseek` | `DEEPSEEK_API_KEY` | `https://api.deepseek.com/chat/completions` | OpenAI-compatible. |
+| `openrouter` | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1/chat/completions` | OpenAI-compatible. |
+| `together` | `TOGETHER_API_KEY` | `https://api.together.xyz/v1/chat/completions` | OpenAI-compatible. |
+| `ollama` | *(none required)* | `http://host.docker.internal:11434/v1/chat/completions` | Local inference; memory-bound on Apple Silicon for 32B models. |
+| `openai_compatible` | `OPENAI_API_KEY` (or `--api-key-env`) | *(must pass `--base-url`)* | vLLM, LiteLLM, or any custom OpenAI-compatible server. |
+| `scripted-sql` | *(none)* | *(offline deterministic fixture)* | Zero-token E2E verification of the full AkôFlow + Postgres + evaluator stack. |
 
-Load the schema and standard tables (~1.22M rows across 14 tables in ~15s):
-```bash
-python load_dump.py --host localhost --port 5432
-cd ..
-```
-*(To also include all 143M rows of stock data, add `--full` to the load command).*
+Key CLI options for `run_akoflow_benchmark.py`:
+- `--instances`: `'core14'` (54 non-stock tasks), `'all'` (69 tasks), ranges (`'0-5'`), comma-separated indices (`'0,1,2,16'`), or task IDs (`'local_jabuti_016'`).
+- `--profile`: `core14` (default) or `full15`.
+- `--concurrency`: Maximum concurrent prediction lanes (default: `4`; recommended `3–6` locally).
+- `--max-steps`: Max ReAct steps per task (default: `20`).
+- `--wall-seconds`: Per-task wall-clock limit in seconds (default: `600`).
+- `--statement-timeout-ms` / `--psql-timeout-s`: Defaults to `30000` ms / `45` s on `core14`, and `60000` ms / `75` s on `full15`.
+- `--base-url` / `--api-key-env`: Override endpoint URL or host env var name.
 
 ---
 
-### 3. Build Agent Image
+## Data Profiles (`core14` vs. `full15`)
 
-Build the container image used for task execution:
+The 69 JABUTI-SQL tasks partition cleanly into two database profiles:
+
+| Profile | Tables Loaded | Tasks Covered | Typical Restore Time |
+| --- | --- | --- | --- |
+| `core14` (default) | 14 core tables (~1.22M rows, ~420 MB; stock table empty) | **54 tasks** (`--instances core14`) | ~15 seconds |
+| `full15` | All 15 tables + `mv_estoque_mais_recente` (135M+ stock rows, ~27 GB with indexes) | **All 69 tasks** (`--instances all`), including the 15 stock tasks (`009–011`, `024–026`, `030–035`, `066–068`) | Several minutes (amortize with `--keep-db` / `--reuse-db`) |
+
+---
+
+## Understanding the Output & Provenance
+
+Every `run_akoflow_benchmark.py` run writes a self-contained export directory at `--output`:
+
+```text
+<output>/
+├── attestation.json                   # Cohort verification, concurrency metrics, image/schema fingerprints
+├── provenance.db                      # Queryable SQLite database (auto-ingested)
+├── operator-metadata/                 # Non-secret restore & probe metadata (and db-state.json if --keep-db)
+├── run-metadata.json                  # AkôFlow run metadata
+└── activities/
+    ├── <prefix>-predict-local-jabuti-000/
+    │   └── workspace/
+    │       ├── receipt.json           # Outcome, answer selection, latencies, tokens, SHA-256 digests
+    │       ├── result.csv             # Submitted prediction CSV
+    │       ├── trajectory.json        # Full step-by-step ReAct trace
+    │       └── spider/result.json     # Spider-compatible result record
+    └── <prefix>-evaluate-benchmark/
+        └── workspace/
+            └── evaluation_report.json # Canonical accuracy, per-difficulty, per-persona & 3-persona consistency
+```
+
+### Querying Results with SQLite (`provenance/`)
+
+`provenance.db` is created automatically at the end of each run (or manually via `provenance/ingest_provenance_sqlite.py`). Query it with the 18-query analytical catalog:
+
 ```bash
+# List all 18 pre-packaged queries
+./spider-env/bin/python methods/spider-agent-jabuti/provenance/provenance_queries.py --list
+
+# Run all queries against a run's provenance.db
+./spider-env/bin/python methods/spider-agent-jabuti/provenance/provenance_queries.py \
+  --db_path methods/spider-agent-jabuti/output/my-gemini-run/provenance.db \
+  --run-all
+
+# Export a full Markdown analytical report
+./spider-env/bin/python methods/spider-agent-jabuti/provenance/provenance_queries.py \
+  --db_path methods/spider-agent-jabuti/output/my-gemini-run/provenance.db \
+  --export-markdown methods/spider-agent-jabuti/output/my-gemini-run/analysis_report.md
+```
+
+To compare multiple models side-by-side in one SQLite database, ingest each export directory with the same `--db_path`:
+```bash
+./spider-env/bin/python methods/spider-agent-jabuti/provenance/ingest_provenance_sqlite.py \
+  --results_dir methods/spider-agent-jabuti/output/my-gemini-run \
+  --db_path methods/spider-agent-jabuti/output/comparison.db
+```
+
+See [`provenance/README.md`](./provenance/README.md) for the full schema, views, and query catalog.
+
+---
+
+## Evaluation Metrics & Sandbox Behavior
+
+### Canonical Evaluation Metrics
+Scored by `akoflow/evaluate_benchmark_dag.py` using `evaluate_jabuti.compare_pandas_table` (denominator-preserving across all scheduled tasks):
+1. **Overall Accuracy**: Fraction of scheduled tasks matching frozen gold CSVs within `1e-2` numerical tolerance.
+2. **Stratified by Difficulty**: Accuracy across `simple`, `medium`, and `hard`.
+3. **Stratified by Persona**: `Cidadã Leiga`, `Analista de Dados em Saúde`, `Médico Gestor Hospitalar`.
+4. **Semantic Consistency**: Fraction of 3-persona question groups where all 3 personas are present and answered correctly.
+
+### Sandbox & Read-Only Enforcement (Important for Paper Methodology)
+The AkôFlow prediction container preserves the Spider Agent prompt (`POSTGRES_SYSTEM`), action space (`Bash`, `Terminate`, `CreateFile`, `EditFile`), and canonical scorer, while hardening execution:
+- **`psql` interception (`spider_agent/envs/live_shell.py`)**: Rewrites `-U postgres` → `-U pilot_reader`, wraps queries in `BEGIN READ ONLY`, enforces `statement_timeout`, supports `--` comments and `\copy (...) TO '<file>.csv'`, and rejects write statements, multi-statements, dollar-quoting, pipes, and `psql -f`.
+- **Sandboxed non-`psql` commands**: Executed inside `/opt/jabuti-tool` chroot (`UID 62037`) with `libseccomp` blocking sockets and `fork`/`clone`, exposing standard read/text utilities (`bash`, `psql`, `cat`, `ls`, `head`, `grep`, `tail`, `wc`, `cut`, `sort`) without `python3`.
+
+See [`docs/recovery/system-state-and-paper-guide.md`](../../docs/recovery/system-state-and-paper-guide.md) for the detailed comparison with standalone Spider Agent.
+
+---
+
+## Sequential Batch Reference (`run.py`)
+
+For single-machine sequential baseline runs without AkôFlow (against the standing `jabuti-postgres` container in `jabuti_db/`), `run.py` remains supported as the **scientific batch reference**:
+
+```bash
+# Start standing PostgreSQL and load core14 (or add --full)
+cd methods/spider-agent-jabuti/jabuti_db && docker compose up -d && python load_dump.py --host localhost --port 5432 && cd ..
+
+# Build legacy batch agent image and run sequential tasks
 docker build -t spider_agent_jabuti-image spider_agent/images/spider_agent_jabuti-image/
+python run.py --model qwen2.5-coder:32b -i 0-3 -s smoke_trio
+
+# Extract predictions and evaluate
+python get_jabuti_submission_data.py --experiment_suffix qwen2.5-coder_32b-smoke_trio --results_folder_name evaluation/predictions/smoke_trio
+python evaluate_jabuti.py --result_dir evaluation/predictions/smoke_trio --gold_dir evaluation/gold --jabuti_jsonl examples/jabuti.jsonl
 ```
 
 ---
 
-### 4. Setup Tasks & Gold Standard Data
+## Deprecated Legacy Scripts (Do Not Use for New Runs)
 
-Verify or generate the benchmark task directories and ground truth CSVs:
-```bash
-# Generate tasks and gold results for smoke test (tasks 0, 1, 2)
-python setup_jabuti.py --generate-gold --instances 0,1,2 --pg-host localhost --pg-port 5432
+Earlier prototypes used **Docker-out-of-Docker (DooD)** (`/var/run/docker.sock`) and a host-mounted `/shared/output` directory. Recovery investigations proved that this path suffered from cross-namespace bind failures, concurrent writer races, gold exposure in cached images, and unattested outputs. The following artifacts are retained **only for historical reference and regression tests**:
 
-# Or generate for all 69 tasks
-python setup_jabuti.py --generate-gold --instances all --pg-host localhost --pg-port 5432
+| Legacy Artifact | Status | Replacement |
+| --- | --- | --- |
+| `run_single_task.py` (default DooD mode) | **Deprecated** | `run_akoflow_benchmark.py` (uses `akoflow/benchmark_task.py` inside AkôFlow containers) |
+| `akoflow/generate_akoflow_workflow.py` (default mode without `--benchmark-dag`) | **Deprecated** | `akoflow/generate_akoflow_workflow.py --benchmark-dag` |
+| `akoflow/workflow_jabuti.yaml` & `akoflow/workflow_smoke.yaml` | **Deprecated** | Generated dynamically per run by `run_akoflow_benchmark.py` or `--benchmark-dag` |
+| `akoflow/verify_akoflow_run.py` | **Deprecated** | Native cohort attestation inside `akoflow/submit_benchmark.py` (`attestation.json`) |
+| Top-level shims `generate_akoflow_workflow.py`, `ingest_provenance_sqlite.py`, `provenance_queries.py` | **Legacy shims** | Call scripts under `akoflow/` and `provenance/` directly (or use `run_akoflow_benchmark.py`) |
+
+---
+
+## Directory Layout
+
+```text
+methods/spider-agent-jabuti/
+├── README.md                            # This guide
+├── run_akoflow_benchmark.py             # Verified top-level one-command AkôFlow benchmark runner
+├── requirements.txt                     # Host Python dependencies
+│
+├── akoflow/                             # Verified AkôFlow parallel DAG pipeline
+│   ├── README_AKOFLOW.md                # Operator & architecture guide (one-command + manual steps)
+│   ├── benchmark_task.py                # Containerized multi-task prediction runner (no gold)
+│   ├── evaluate_benchmark_dag.py        # Isolated fan-in canonical evaluator
+│   ├── generate_akoflow_workflow.py     # DAG YAML generator (--benchmark-dag)
+│   ├── submit_benchmark.py              # Parallel lane scheduler, poller, exporter & attester
+│   ├── operator/
+│   │   ├── restore.py                   # Tuned disposable Postgres restore (core14 / full15)
+│   │   └── probes.py                    # 16 security/route checks + W=6 concurrency probe
+│   ├── pilot_images/Dockerfile          # Multi-stage prediction & evaluation Docker targets
+│   └── [legacy: verify_akoflow_run.py, workflow_jabuti.yaml, workflow_smoke.yaml]
+│
+├── provenance/                          # Isolated SQLite provenance & analytics
+│   ├── README.md                        # Schema, views, and query guide
+│   ├── ingest_provenance_sqlite.py      # Ingests AkôFlow v1 exports & legacy runs into provenance.db
+│   ├── provenance_queries.py            # 18-query analytical CLI & Python catalog
+│   └── provenance_queries.sql           # Standalone SQL catalog for GUI tools
+│
+├── spider_agent/                        # Core Spider Agent loop, cloud LLM transport, sandboxed shell
+├── tests/                               # 108 automated unit & integration tests
+├── jabuti_db/                           # Standing PostgreSQL docker-compose & dump loader
+├── examples/                            # 69 JABUTI-SQL task definitions (jabuti.jsonl + local_jabuti_000..068)
+├── evaluation/                          # Frozen gold CSVs and extracted predictions
+├── run.py                               # Sequential batch reference runner (non-AkôFlow)
+├── evaluate_jabuti.py                   # Canonical pandas table comparator & scorer
+├── setup_jabuti.py                      # Task & gold setup utility
+└── get_jabuti_submission_data.py        # Prediction extractor for batch run.py
 ```
 
 ---
 
-## 🧪 Running Tasks
+## Running the Test Suite
 
-### Smoke Test (3 Instances: Tasks 0, 1, 2)
-Runs the Question 1 trio across all 3 personas querying the `instituicao` table:
-
-```bash
-# Option A: Directly using raw local Ollama model name (no "gpt-" required!)
-python run.py \
-    --model qwen2.5-coder:32b \
-    -i 0-3 \
-    -s smoke_trio
-
-# Option B: Using provider prefix
-python run.py \
-    --model ollama/qwen2.5-coder:32b \
-    -i 0-3 \
-    -s smoke_trio
-
-# Option C: Using legacy alias
-python run.py \
-    --model gpt-qwen-coder \
-    -i 0-3 \
-    -s smoke_trio
-```
-
-> **Model & Provider Configuration:**
-> - `--model <name>`: Accepts raw local model names (e.g. `qwen2.5-coder:32b`, `devstral-small-2:24b`), provider prefixes (`ollama/model`, `openai/gpt-4o`), or legacy names (`gpt-qwen-coder`).
-> - `--provider [ollama|openai|azure|deepseek|groq]`: Explicit backend selection (defaults to `ollama`).
-> - `--base_url <url>`: Connect to any custom OpenAI-compatible server (e.g. `http://localhost:11434/v1` or vLLM).
-> - Colons in model tags (e.g. `:32b`) are automatically sanitized to `_` in experiment directories to prevent Docker volume path conflicts.
-
-> **Task selection flags:**
-> - `-i 0-3`: Python slice running indices 0, 1, and 2.
-> - `-i 0,1,2,21,22,23`: Comma-separated indices.
-> - `-n local_jabuti_000`: Run an individual task by name.
-> - `-i all`: Run the entire benchmark suite.
-
----
-
-### Atomic Single-Task Execution (`run_single_task.py`)
-
-For distributed orchestration (such as **AkôFlow**) or isolated task debugging, `run_single_task.py` runs a single task instance inside a uniquely named Docker sandbox (`spider-jabuti-<model>-<task_id>-<uuid>`) and emits standardized telemetry and W3C PROV artifacts:
+Run all **108** unit tests from an isolated temporary working directory (so test logs do not pollute the repository):
 
 ```bash
-python run_single_task.py \
-    --task_id local_jabuti_000 \
-    --test_path ./examples/jabuti.jsonl \
-    --model qwen2.5-coder:32b \
-    --provider ollama \
-    --base_url http://localhost:11434/v1 \
-    --output_dir output/single_run/local_jabuti_000 \
-    --max_steps 20
+REPO_ROOT="$(pwd)"
+(cd "$(mktemp -d)" && PYTHONDONTWRITEBYTECODE=1 \
+  "$REPO_ROOT/spider-env/bin/python" \
+  -m unittest discover -s "$REPO_ROOT/methods/spider-agent-jabuti/tests" -v)
 ```
-
-#### POSIX Exit Codes
-- `0`: Task completed normally (`result.csv` generated).
-- `1`: Task aborted due to exception, repeated identical action loop, or missing `result.csv`.
-- `2`: Task timed out (exceeded `--max_steps`).
-
-#### Per-Task Output Artifact Contract
-Every task execution writes the following files into `--output_dir`:
-- `result.csv`: Normalized RFC 4180 CSV prediction table for evaluation.
-- `trajectory.json`: Full micro-step ReAct trace (thoughts, actions, observations).
-- `metrics.json`: Decomposed wall-clock latencies (`t_total_ms`, `t_llm_ms`, `t_db_ms`), token usage (`tokens_prompt`, `tokens_completion`, `tokens_total`), `step_count`, `export_syntax` (`COPY_TO_STDOUT`, `PSQL_PLAIN`, or `NONE`), and `exit_code`.
-- `task_provenance.json`: W3C PROV-JSON document linking `TaskSpec`, `DatabaseState`, `ModelVersion`, `DockerContainer`, `PredictionOutput`, `Metrics`, and `TrajectoryJSON` entities across `LLMBackend`, `PostgreSQLServer`, and `AkôFlowEngine` agents.
-- `spider/result.json`: Backwards-compatible Spider2 trajectory/result file.
-- `task.log`: Detailed `DEBUG`-level log for the task execution.
-
----
-
-### AkôFlow Workflow Generation (`generate_akoflow_workflow.py`)
-
-Generate an AkôFlow workflow YAML specification modeling the benchmark sweep as a parallel fan-out/fan-in DAG (`preflight-check` → `task-local_jabuti_000`..`N` → `evaluation`):
-
-```bash
-# Generate 3-instance smoke test workflow
-python generate_akoflow_workflow.py \
-    --model qwen2.5-coder:32b \
-    --instances 0,1,2 \
-    --output_yaml akoflow/workflow_smoke.yaml
-
-# Generate full 69-instance benchmark workflow
-python generate_akoflow_workflow.py \
-    --model qwen2.5-coder:32b \
-    --instances all \
-    --output_yaml akoflow/workflow_jabuti.yaml
-```
-
-> **Generator CLI Options:**
-> - `--model`: Target LLM model name (default: `qwen2.5-coder:32b`).
-> - `--instances`: Subset filter (`all`, comma-separated indices like `0,1,2`, ranges like `0-5`, or task IDs like `local_jabuti_000`).
-> - `--output_yaml`: Output YAML path (default: `akoflow/workflow_jabuti.yaml`).
-> - `--namespace`: AkôFlow namespace (default: `escience-jabuti`).
-> - `--image`: Base runner image (default: `spider-agent-runner:latest`).
-> - `--cpu_limit` / `--memory_limit`: Per-activity resource limits (defaults: `"1"` and `"2Gi"`).
-> - See [`akoflow/README_AKOFLOW.md`](./akoflow/README_AKOFLOW.md) for complete remote server deployment, NFS/SSHFS shared volume setup, workflow submission, and provenance verification instructions.
-
-### AkôFlow Run & Provenance Verification (`akoflow/verify_akoflow_run.py`)
-
-Verify that all expected tasks produced non-empty `result.csv`, `metrics.json`, and valid W3C PROV `task_provenance.json` records (with matching SHA256 digests), aggregate decomposed latencies ($T_{LLM}$ vs. $T_{DB}$), and optionally check AkôFlow's `/provenance/` REST API:
-
-```bash
-python akoflow/verify_akoflow_run.py \
-    --results_dir output/test_phase2 \
-    --expected_tasks 0,1,2
-```
-
----
-
-## 📊 Evaluation & Metrics
-
-### Option A: Evaluate `run_single_task.py` / AkôFlow Output Directory Directly
-`evaluate_jabuti.py` natively discovers nested `<result_dir>/<instance_id>/result.csv` task directories produced by `run_single_task.py`:
-```bash
-python evaluate_jabuti.py \
-    --result_dir output/single_run \
-    --gold_dir evaluation/gold \
-    --jabuti_jsonl examples/jabuti.jsonl
-```
-
-### Option B: Extract & Evaluate Batch `run.py` Outputs
-After running `run.py`, extract flat prediction CSVs and evaluate:
-```bash
-python get_jabuti_submission_data.py \
-    --experiment_suffix gpt-qwen-coder-smoke_trio \
-    --results_folder_name evaluation/predictions/gpt-qwen-coder-smoke_trio
-
-python evaluate_jabuti.py \
-    --result_dir evaluation/predictions/gpt-qwen-coder-smoke_trio \
-    --gold_dir evaluation/gold \
-    --jabuti_jsonl examples/jabuti.jsonl
-```
-
-### Reported Metrics:
-1. **Overall Accuracy**: Fraction of tasks matching gold CSVs within 1e-2 numerical tolerance.
-2. **Stratified by Difficulty**: Accuracy across `simple`, `medium`, and `hard` questions.
-3. **Stratified by Persona**:
-   - `Cidadã Leiga` (Everyday Citizen)
-   - `Analista de Dados em Saúde` (Health Data Analyst)
-   - `Médico Gestor Hospitalar` (Hospital Medical Manager)
-4. **Semantic Consistency**: Fraction of question groups where all three persona formulations resulted in the correct answer.
-
----
-
-## 🗄️ Queryable Provenance Store (`ingest_provenance_sqlite.py`)
-
-While W3C PROV-JSON files (`task_provenance.json`) and granular telemetry (`metrics.json`) provide a standardized, auditable lineage record per task, analyzing 69 individual JSON files manually is cumbersome.
-
-The **SQLite Provenance Ingestion Harness** (`ingest_provenance_sqlite.py`) consolidates task-level provenance, telemetry, evaluation scores, and step-by-step ReAct trajectories into a self-contained, relational SQLite database (`provenance.db`).
-
-### Why an Isolated Database?
-- **Domain Database Integrity**: Provenance metadata is strictly isolated from `jabuti-postgres` (`jabuti_sql` on port 5432). Storing logs or telemetry inside `jabuti_sql` would pollute the schema, risk exposing tables to the agent during `\dt` commands, and allow potential corruption from agent SQL queries.
-- **Zero-Dependency Portability**: Built with Python's standard `sqlite3` library, requiring no external database servers, background services, or network configuration.
-- **Complete Lineage Preservation**: Exposes structured relational columns for rapid filtering and aggregation while preserving the raw W3C PROV-JSON payload in a `raw_prov_json` column.
-
-### Ingestion Usage
-
-```bash
-# Ingest a specific run into <results_dir>/provenance.db:
-python ingest_provenance_sqlite.py \
-    --results_dir output/qwen2.5-coder_32b-full-run
-
-# Ingest into a shared multi-run database (for side-by-side model comparison):
-python ingest_provenance_sqlite.py \
-    --results_dir output/qwen2.5-coder_32b-full-run \
-    --db_path output/benchmark_provenance.db
-```
-
-### Database Schema & Analytical Views
-
-| Entity | Type | Description |
-|---|---|---|
-| **`runs`** | Table | Top-level benchmark experiment record (`run_id`, `model`, `provider`, `accuracy`, `avg_llm_sec`, `avg_db_sec`, `total_duration_sec`). |
-| **`task_provenance`** | Table | Granular per-task record (69 rows) with persona, difficulty, parent group, prompt text & hash, decomposed latencies ($T_{Total}$, $T_{LLM}$, $T_{DB}$, $T_{Other}$), token counts, export syntax, exit code, correctness (`is_correct`), and full `raw_prov_json`. |
-| **`task_steps`** | Table | Full ReAct cognitive steps trace (thoughts, actions, action types, parsed SQL queries, observations). |
-| **`v_persona_summary`** | View | Pre-computed aggregation by persona (task count, accuracy %, avg LLM latency, avg ReAct steps). |
-| **`v_difficulty_summary`** | View | Pre-computed aggregation by difficulty tier (`simple`, `medium`, `hard`). |
-| **`v_sql_actions`** | View | Extracted SQL commands and queries executed by the model during the benchmark. |
-
-### Querying the Provenance Store
-
-#### 1. Via CLI (`--query` flag)
-```bash
-python ingest_provenance_sqlite.py \
-    --results_dir output/qwen2.5-coder_32b-full-run \
-    --query "SELECT * FROM v_difficulty_summary;"
-```
-
-#### 2. Via `sqlite3` CLI
-```bash
-sqlite3 output/qwen2.5-coder_32b-full-run/provenance.db \
-  "SELECT persona, COUNT(*), ROUND(AVG(is_correct)*100, 1) AS acc_pct, ROUND(AVG(t_llm_ms)/1000, 1) AS avg_llm_sec FROM task_provenance GROUP BY persona;"
-```
-
-#### 3. In Python / Jupyter Notebooks
-```python
-import sqlite3
-import pandas as pd
-
-conn = sqlite3.connect("output/qwen2.5-coder_32b-full-run/provenance.db")
-df_prov = pd.read_sql("SELECT * FROM task_provenance", conn)
-df_steps = pd.read_sql("SELECT * FROM task_steps", conn)
-```
-
-#### 4. In Database GUIs
-Open `provenance.db` directly in **DBeaver**, **TablePlus**, **DB Browser for SQLite**, or the **VS Code SQLite Viewer** extension to run interactive queries and export charts.
-
-### 📚 Pre-Packaged Query Catalog (`provenance_queries.py` & `.sql`)
-
-To save researchers and professors from writing SQL queries from scratch, the framework includes a curated catalog of 18 analytical queries organized across 6 research themes:
-1. **Accuracy & Stratification**: `overall_summary`, `persona_performance`, `difficulty_breakdown`, `semantic_consistency`, `semantic_consistency_summary`.
-2. **Latency & Telemetry**: `decomposed_latency_summary` ($T_{LLM}$ vs $T_{DB}$), `slowest_tasks`, `db_heavy_tasks`.
-3. **Cognitive Trajectories & Tokens**: `token_consumption_by_persona`, `high_step_tasks` (reasoning loops $\ge 8$ steps), `react_action_distribution`.
-4. **Tool Adherence**: `export_syntax_compliance` (`COPY_TO_STDOUT` vs `PSQL_PLAIN`), `non_standard_exports`.
-5. **Failure Diagnostics**: `failed_tasks_detail`, `row_count_mismatches`, `empty_predictions`.
-6. **Scientific Lineage & Auditing**: `provenance_integrity_audit`, `model_version_audit`.
-
-```bash
-# List all 18 queries in the catalog:
-python provenance_queries.py --list
-
-# Run a specific query (e.g. semantic consistency):
-python provenance_queries.py --run semantic_consistency
-
-# Execute all queries and display formatted tables:
-python provenance_queries.py --run-all
-
-# Export a complete analytical Markdown report:
-python provenance_queries.py --export-markdown report.md
-
-# Standalone SQL file for DBeaver / TablePlus / SQLite CLI:
-# -> methods/spider-agent-jabuti/provenance_queries.sql
-```
-
----
-
-## ⚙️ Configuration & Environment Variables
-
-| Variable | Default | Description |
-|---|---|---|
-| `OPENAI_API_KEY` | `ollama` | API key or token for LLM API |
-| `OPENAI_BASE_URL` / `LLM_BASE_URL` | `http://localhost:11434/v1` | OpenAI-compatible base URL for LLM inference |
-| `LLM_PROVIDER` | `ollama` | Default LLM provider (`ollama`, `openai`, `azure`, `deepseek`, `groq`) |
-| `LLM_WEIGHTS_DIGEST` | *(auto-detected)* | Optional override for model weights SHA256 digest in W3C PROV |
-| `JABUTI_PG_HOST` | `jabuti-postgres` | PostgreSQL hostname inside Docker network |
-| `JABUTI_PG_PORT` | `5432` | PostgreSQL port |
-| `JABUTI_DB_DUMP_SHA256` | *(auto-detected)* | Optional override for PostgreSQL dump SHA256 digest in W3C PROV |
-| `SPIDER_DOCKER_NETWORK` | `spider-net` | Bridge network connecting agent and database |
-
----
-
-## 🐛 Debugging & Troubleshooting
-
-### 1. Run Unit & Integration Tests
-Verify W3C PROV generation, latency/token instrumentation, export syntax classification, single-task failure handling, and AkôFlow YAML generation without needing a live LLM or database:
-```bash
-# Run all 17 tests across the test suite:
-python3 -m unittest discover -s tests/ -v
-
-# Or run individual test suites:
-python3 tests/test_provenance.py -v
-python3 tests/test_generate_akoflow_workflow.py -v
-python3 tests/test_verify_akoflow_run.py -v
-python3 tests/test_ingest_provenance_sqlite.py -v
-python3 tests/test_provenance_queries.py -v
-```
-
-### 2. Dry-Run Validation (`--dry_run`)
-Test CLI parsing, task resolution, container naming, and output artifact creation (`result.csv`, `trajectory.json`, `metrics.json`, `task_provenance.json`) without launching a Docker container or calling an LLM:
-```bash
-python3 run_single_task.py \
-    --task_id local_jabuti_000 \
-    --model qwen2.5-coder:32b \
-    --output_dir output/dry_run/local_jabuti_000 \
-    --dry_run
-```
-
-### 3. Inspecting Task Logs, Trajectories & Provenance
-When debugging a failed or low-accuracy task in `<output_dir>`:
-- **Execution Log**: Check `<output_dir>/task.log` for full `DEBUG` logs (including raw LLM responses and Docker container setup).
-- **Step-by-Step Trajectory**: Inspect `<output_dir>/trajectory.json` to see each ReAct turn (`thought`, `action`, `observation`).
-- **Decomposed Latencies & Exit Status**: Inspect `<output_dir>/metrics.json` to compare LLM inference wait time (`t_llm_ms`) vs. database execution time (`t_db_ms`), check `export_syntax` (`COPY_TO_STDOUT` vs. `PSQL_PLAIN`), and verify `exit_code`.
-- **W3C PROV Graph**: Inspect `<output_dir>/task_provenance.json` to verify `jabuti:status` (`SUCCESS`, `TIMEOUT`, `FAILURE`), `jabuti:is_partial`, and entity SHA256 checksums.
-
-### 4. Re-running or Overwriting Tasks
-By default, `run_single_task.py` skips tasks that already have a `result.csv` or `spider/result.json` in `--output_dir`:
-- Pass `--overwriting` to force a fresh run and clean previous artifacts in `--output_dir`.
-- Pass `--retry_failed` to re-run only tasks whose previous execution did not finish cleanly.
-
-### 5. Common Infrastructure Checks
-- **PostgreSQL Connectivity**:
-  ```bash
-  docker exec -it jabuti-postgres pg_isready -U postgres -d jabuti_sql
-  ```
-- **Docker Network Inspection**:
-  Ensure `jabuti-postgres` is attached to `spider-net`:
-  ```bash
-  docker network inspect spider-net
-  ```
-- **Ollama / LLM Endpoint Availability**:
-  ```bash
-  curl -sf http://localhost:11434/v1/models | python3 -m json.tool
-  ```
-  *(Note: When running agent containers on Linux that connect to Ollama on the host, ensure Ollama binds to `0.0.0.0:11434` or pass `--base_url http://host.docker.internal:11434/v1`).*
-- **Orphaned Sandbox Containers**:
-  `run_single_task.py` destroys its container in a `finally` block and traps `SIGINT`/`SIGTERM`, but if a process was killed with `SIGKILL`, clean up leftover containers with:
-  ```bash
-  docker ps -a --filter "name=spider-jabuti-" -q | xargs -r docker rm -f
-  ```
-
----
-
-## 🛠️ Maintenance & Refactoring Notes
-
-- **Function Logic Preservation**: Core action resolution, environment lifecycle, and controller bindings follow the standard Spider-Agent contract to ensure compatibility with future planned refactoring.
-- **Isolation**: All JABUTI-SQL execution logic resides exclusively within this directory (`methods/spider-agent-jabuti`).
