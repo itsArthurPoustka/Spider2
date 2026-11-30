@@ -36,7 +36,9 @@ class PromptAgent:
         temperature=0.5,
         max_memory_length=10,
         max_steps=15,
-        use_plan=False
+        use_plan=False,
+        *,
+        model_call=None,
     ):
         
         self.model = model
@@ -59,6 +61,7 @@ class PromptAgent:
         self.codes = []
         self.work_dir = "/workspace"
         self.use_plan = use_plan
+        self.model_call = model_call
         self.t_llm_ms = 0.0
         self.t_db_ms = 0.0
         self.tokens_prompt = 0
@@ -167,7 +170,8 @@ class PromptAgent:
             })  
             _t0_llm = time.perf_counter()
             try:
-                status, response = call_llm({
+                call_model = self.model_call if self.model_call is not None else call_llm
+                status, response = call_model({
                     "model": self.model,
                     "provider": self.provider,
                     "base_url": self.base_url,

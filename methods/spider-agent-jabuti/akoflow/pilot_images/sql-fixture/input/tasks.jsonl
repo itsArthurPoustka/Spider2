@@ -1,0 +1,1 @@
+{"instance_id":"local_jabuti_000","type":"PostgreSQL","question":"Return the inventory rows ordered by item, with columns database, reader, item and quantity.","parent_id":0,"persona":"fixture","difficulty":"simple"}

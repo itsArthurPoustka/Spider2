@@ -6,6 +6,21 @@
   <a href="https://docs.google.com/document/d/1sCobAqJZcko-Vl3biOycwvCIR7kTwBPrhsgVfvaX1Fg/edit?usp=sharing">Submission Guidance</a>
 </p>
 
+## Run JABUTI-SQL with Spider Agent and AkôFlow
+
+This checkout includes a local PostgreSQL benchmark integration alongside the upstream Spider 2.0 benchmarks. AkôFlow Desktop 1.0.36 schedules the prediction container and transfers its artifacts to a successor activity. Each Spider attempt has a private workspace. The local pilot needs neither a host `/shared/output` directory nor a Docker socket inside the prediction container.
+
+**Verified result.** Local Ollama `qwen2.5-coder:32b` submitted 952 rows for `local_jabuti_016`. An independent evaluator reproduced the frozen gold bytes on a fresh core-14 restore and scored the retained submission **1/1**. This covers one live task on Apple Silicon. The live run retained its output and scoring took place afterward. The scripted concurrency and interruption tests used synthetic tasks. [Live retry report](docs/recovery/live-32b-task016-reader-retry.md) · [Evaluator record](docs/recovery/task016-evaluator-verification.json)
+
+| What you want to do | Start here |
+| --- | --- |
+| Learn the Desktop API and submit a local workflow | [API operator guide](docs/recovery/akoflow-api.md) |
+| Run the deterministic two-activity integration check | [One-task pilot](docs/recovery/one-task-pilot.md) |
+| Run the local model against the disposable benchmark database | [Live operator runbook](docs/recovery/local-live-runbook.md) |
+| Inspect retries, isolation checks and earlier architecture decisions | [Recovery evidence index](docs/recovery/README.md) |
+
+The default core-14 restore leaves the large stock table empty. Choose the data profile before selecting tasks. The tested local 32B configuration used about 26.3 GiB of model memory at 32,768 tokens and drove substantial system swap on a 48 GiB Mac. A scored multi-task live cohort and remote execution remain unqualified.
+
 ## 📰 News 
 
 - **2026-08-12**: We sincerely apologize for the ongoing disruption to Spider 2.0-Snow access. The Snowflake evaluation account is currently experiencing an unexpected suspension issue, and we are working urgently with the Snowflake team to resolve it as quickly as possible. Thank you for your patience and understanding.

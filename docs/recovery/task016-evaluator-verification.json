@@ -1,0 +1,29 @@
+{
+  "task": "local_jabuti_016",
+  "run": "jabuti-retry-live016-3axcu8jv-r1",
+  "attempt": "f1398ff1-82c7-41a5-82c5-687f16dbc6c9",
+  "snapshot": {
+    "pair_id": "553afc6d-df93-4af4-a260-54a706bf555e",
+    "archive_sha256": "ccc3324edd811fe2ae3062387759ee005947f2729cbd1009177392922e8f877b",
+    "source_revision": "c373a15e8783307f0695143c0d9e1388eba7234c",
+    "restore_profile": "core14",
+    "restore_log_sha256": "3437a2504694e1b35d1bdd04a4543be5eed0a25e16563f41caa159715b13b2ee",
+    "cluster_id": "7713770413869494312",
+    "server_version_num": "160015",
+    "table_sha256": "7cbb1379ca66db946eccc25d75c94b0a6a6fd43619935ab7045faaa041f472dc"
+  },
+  "selected_sha256": "741b71c0d9fe2989624bb25f52d90421deae5b279e31a72e0be1ccffccf71234",
+  "regenerated_sha256": "04b4a026e88ae943c88a4da0338116f05da90cc75f699debdac9d39b7a6f133d",
+  "frozen_sha256": "04b4a026e88ae943c88a4da0338116f05da90cc75f699debdac9d39b7a6f133d",
+  "reference_sql_sha256": "28485a7a80abbc496571c453b6ee09eb4705e3933e780f9152e161695d356aaa",
+  "scorer_sha256": "1cdabb65f45a8fa0f54bdf64462938a40dc35756148e986c8e5654b4934b4c39",
+  "identical_bytes": true,
+  "identical_ordered_csv": true,
+  "comparison": {
+    "instance_id": "local_jabuti_016",
+    "score": 1,
+    "error_info": null,
+    "pred_rows": 952,
+    "gold_rows": 952
+  }
+}

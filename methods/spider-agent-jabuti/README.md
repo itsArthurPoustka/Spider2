@@ -1,5 +1,9 @@
 # Spider-Agent-JABUTI
 
+## Current local AkôFlow entry points
+
+Start with the [Desktop API guide](../../docs/recovery/akoflow-api.md) to submit a deterministic workflow. The [live runbook](../../docs/recovery/local-live-runbook.md) covers the separate task-016 prediction profile and its disposable reader. Use the pilot flags and image targets in those guides. The general workflow generator described below retains its earlier execution path. [Verified 32B retry](../../docs/recovery/live-32b-task016-reader-retry.md) · [Independent score](../../docs/recovery/task016-evaluator-verification.json)
+
 An autonomous agent framework adapted from Spider 2.0 to evaluate LLMs on the **JABUTI-SQL** benchmark in isolated Docker environments.
 
 ---

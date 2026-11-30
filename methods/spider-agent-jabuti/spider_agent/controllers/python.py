@@ -13,9 +13,9 @@ logger = logging.getLogger("spider_agent.pycontroller")
 
 
 class PythonController:
-    def __init__(self, container, work_dir="/workspace"):
+    def __init__(self, container, work_dir="/workspace", *, mnt_dir=None):
         self.container = container
-        self.mnt_dir = [mount['Source'] for mount in container.attrs['Mounts']][0]
+        self.mnt_dir = mnt_dir if mnt_dir is not None else container.attrs['Mounts'][0]['Source']
         self.work_dir = work_dir
         
         

@@ -29,6 +29,7 @@ Usage:
 """
 
 import argparse
+import shlex
 import json
 import os
 import re
@@ -271,6 +272,61 @@ def build_workflow_dict(
     }
 
 
+def build_local_pilot(prediction_image, evaluation_image, namespace, cpu_limit, memory_limit, *,
+                      sql_pilot=False, sql_config_path=None, real_task=False):
+    """Use the two separately built images with one deterministic pilot instance."""
+    if not prediction_image or not evaluation_image or prediction_image == evaluation_image:
+        raise ValueError("the local pilot requires distinct --prediction-image and --evaluation-image")
+    if any(any(c.isspace() for c in image) for image in (prediction_image, evaluation_image)):
+        raise ValueError("image references may not contain whitespace")
+    task_id = "local_jabuti_000"
+    if real_task:
+        if __package__ or __name__ != "__main__":
+            from akoflow.sql_contract import REAL_MODEL, REAL_TASK
+        else:
+            from sql_contract import REAL_MODEL, REAL_TASK
+        task_id = REAL_TASK
+        if not sql_config_path:
+            raise ValueError("the real task requires a trusted SQL configuration")
+    output = f"handoff/{task_id}"
+    limits = {"cpuLimit": str(cpu_limit), "memoryLimit": str(memory_limit)}
+    prefix = ""
+    if sql_config_path is not None:
+        if not (sql_pilot or real_task) or not os.path.isabs(sql_config_path) or any(ord(c) < 32 for c in sql_config_path):
+            raise ValueError("SQL connection configuration requires an absolute path in SQL pilot mode")
+        prefix = "JABUTI_SQL_CONFIG=" + shlex.quote(sql_config_path) + " "
+    model = REAL_MODEL if real_task else "fixture:sql" if sql_pilot else "fixture:pilot"
+    predict = {
+        "name": "predict",
+        "image": prediction_image,
+        **limits,
+        "run": (
+            f"{prefix}python /app/run_single_task.py --akoflow --scripted-pilot "
+            f"--task_id {task_id} --test_path /app/pilot-input/tasks.jsonl "
+            f"--task_dir /app/pilot-input/{task_id} --model {model} "
+            f"--output_dir {output}"
+        ),
+        "expectedOutputs": [f"{output}/receipt.json"],
+    }
+    evaluate = {
+        "name": "evaluate",
+        "image": evaluation_image,
+        **limits,
+        "dependsOn": ["predict"],
+        "run": "python /app/evaluate_local_pilot.py" + (" --real-task" if real_task else " --sql-pilot" if sql_pilot else ""),
+        "expectedOutputs": [
+            "retained/score.json",
+            *[f"retained/prediction/{name}" for name in
+              ("receipt.json", "result.csv", "trajectory.json", "metrics.json", "task_provenance.json")],
+        ],
+    }
+    return {
+        "name": ("jabuti-local-real-task" if real_task else
+                 "jabuti-local-sql-pilot" if sql_pilot else "jabuti-local-scripted-pilot"),
+        "spec": {"namespace": namespace, "activities": [predict, evaluate]},
+    }
+
+
 def _yaml_scalar(value: str, force_quote: bool = False) -> str:
     """Formats a scalar string safely for YAML 1.2 serialization."""
     s = str(value)
@@ -305,9 +361,10 @@ def dump_workflow_yaml(workflow: Dict[str, Any]) -> str:
         f"name: {_yaml_scalar(workflow['name'])}",
         "spec:",
         f"  namespace: {_yaml_scalar(spec['namespace'])}",
-        f"  image: {_yaml_scalar(spec['image'])}",
-        "  activities:",
     ]
+    if "image" in spec:
+        lines.append(f"  image: {_yaml_scalar(spec['image'])}")
+    lines.append("  activities:")
 
     for activity in spec["activities"]:
         lines.append(f"    - name: {_yaml_scalar(activity['name'])}")
@@ -327,6 +384,11 @@ def dump_workflow_yaml(workflow: Dict[str, Any]) -> str:
             lines.append(
                 f"      memoryLimit: {_yaml_scalar(activity['memoryLimit'], force_quote=True)}"
             )
+        if "image" in activity:
+            lines.append(f"      image: {_yaml_scalar(activity['image'])}")
+        if "expectedOutputs" in activity:
+            lines.append("      expectedOutputs:")
+            lines.extend(f"        - {_yaml_scalar(name)}" for name in activity["expectedOutputs"])
         if "run" in activity:
             lines.append(f"      run: {_yaml_scalar(activity['run'])}")
 
@@ -361,14 +423,16 @@ def generate_workflow_file(
         shared_output_root=shared_output_root,
     )
 
-    yaml_content = dump_workflow_yaml(workflow)
+    write_workflow_yaml(workflow, output_yaml)
+    return workflow
 
+
+def write_workflow_yaml(workflow, output_yaml):
+    yaml_content = dump_workflow_yaml(workflow)
     output_path = os.path.abspath(output_yaml)
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(yaml_content)
-
-    return workflow
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -378,25 +442,25 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--model",
         type=str,
-        default="qwen2.5-coder:32b",
+        default=None,
         help="Target LLM model name (default: qwen2.5-coder:32b).",
     )
     parser.add_argument(
         "--instances",
         type=str,
-        default="all",
+        default=None,
         help="Filter subset of instances (e.g. '0,1,2' for smoke test or 'all' for full suite).",
     )
     parser.add_argument(
         "--output_yaml",
         type=str,
-        default=DEFAULT_OUTPUT_YAML,
+        default=None,
         help="Destination path for generated AkôFlow YAML file.",
     )
     parser.add_argument(
         "--jabuti_jsonl",
         type=str,
-        default="examples/jabuti.jsonl",
+        default=None,
         help="Path to examples/jabuti.jsonl (default: examples/jabuti.jsonl).",
     )
     parser.add_argument(
@@ -408,7 +472,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--image",
         type=str,
-        default="spider-agent-runner:latest",
+        default=None,
         help="Base container image for runner activities (default: spider-agent-runner:latest).",
     )
     parser.add_argument(
@@ -423,31 +487,56 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default="2Gi",
         help="Memory limit per task activity (default: '2Gi').",
     )
+    pilots = parser.add_mutually_exclusive_group()
+    pilots.add_argument("--local-sql-pilot", action="store_true", help="Generate the SELECT-only fixture pilot.")
+    pilots.add_argument("--local-real-task", action="store_true", help="Generate the one real JABUTI parity task.")
+    parser.add_argument("--sql-config-path", help="Runtime path of the trusted SQL connection settings.")
+    pilots.add_argument("--local-pilot", action="store_true", help="Generate the single scripted local pilot.")
+    parser.add_argument("--prediction-image", help="Local pilot prediction image, built without gold.")
+    parser.add_argument("--evaluation-image", help="Local pilot evaluator image with the synthetic gold.")
     return parser.parse_args(argv)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     try:
-        workflow = generate_workflow_file(
-            model=args.model,
-            instances=args.instances,
-            output_yaml=args.output_yaml,
-            jabuti_jsonl=args.jabuti_jsonl,
-            namespace=args.namespace,
-            image=args.image,
-            cpu_limit=args.cpu_limit,
-            memory_limit=args.memory_limit,
-        )
+        if args.sql_config_path is not None and not (args.local_sql_pilot or args.local_real_task):
+            raise ValueError("--sql-config-path requires --local-sql-pilot or --local-real-task")
+        if args.local_pilot or args.local_sql_pilot or args.local_real_task:
+            if any(value is not None for value in (args.instances, args.model, args.jabuti_jsonl, args.image)):
+                raise ValueError("the scripted pilot fixes its task, model, inputs and image roles")
+            workflow = build_local_pilot(args.prediction_image, args.evaluation_image, args.namespace,
+                                         args.cpu_limit, args.memory_limit, sql_pilot=args.local_sql_pilot,
+                                         sql_config_path=args.sql_config_path, real_task=args.local_real_task)
+            filename = "workflow_local_sql_pilot.yaml" if args.local_sql_pilot else "workflow_local_pilot.yaml"
+            if args.local_real_task:
+                filename = "workflow_local_real_task.yaml"
+            output = args.output_yaml or os.path.join(SCRIPT_DIR, filename)
+            write_workflow_yaml(workflow, output)
+            task_count = 1
+        else:
+            if args.prediction_image is not None or args.evaluation_image is not None:
+                raise ValueError("--prediction-image and --evaluation-image require --local-pilot")
+            output = args.output_yaml or DEFAULT_OUTPUT_YAML
+            workflow = generate_workflow_file(
+                model="qwen2.5-coder:32b" if args.model is None else args.model,
+                instances="all" if args.instances is None else args.instances,
+                output_yaml=output,
+                jabuti_jsonl="examples/jabuti.jsonl" if args.jabuti_jsonl is None else args.jabuti_jsonl,
+                namespace=args.namespace,
+                image="spider-agent-runner:latest" if args.image is None else args.image,
+                cpu_limit=args.cpu_limit,
+                memory_limit=args.memory_limit,
+            )
+            task_count = len(workflow["spec"]["activities"]) - 2
     except Exception as exc:
         print(f"ERROR: Failed to generate AkôFlow workflow YAML: {exc}", file=sys.stderr)
         return 1
 
     total_activities = len(workflow["spec"]["activities"])
-    task_count = total_activities - 2
     print(
         f"Generated AkôFlow workflow '{workflow['name']}' "
-        f"({task_count} task activities, {total_activities} total activities) -> {args.output_yaml}"
+        f"({task_count} task activities, {total_activities} total activities) -> {output}"
     )
     return 0
 

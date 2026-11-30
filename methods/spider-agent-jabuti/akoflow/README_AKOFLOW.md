@@ -1,5 +1,8 @@
 # AkôFlow Remote Deployment & Execution Guide for JABUTI-SQL
 
+For the verified local workspace-based path, start with the [Desktop API operator guide](../../../docs/recovery/akoflow-api.md) and [task-016 live runbook](../../../docs/recovery/local-live-runbook.md). The general generator and infrastructure setup below predate the local pilot.
+
+
 This document provides step-by-step instructions for deploying, executing, and verifying the **JABUTI-SQL** autonomous agent benchmark as a parallel scientific workflow on a remote server using **AkôFlow**.
 
 ---

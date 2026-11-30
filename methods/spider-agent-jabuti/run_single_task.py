@@ -189,7 +189,7 @@ def parse_arguments() -> argparse.Namespace:
         "--test_path",
         "-t",
         type=str,
-        default="./examples/jabuti.jsonl",
+        default=None,
         help="Path to JSONL benchmark file (default: './examples/jabuti.jsonl')",
     )
     parser.add_argument(
@@ -240,7 +240,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--output_dir",
         type=str,
-        required=True,
+        default=None,
         help="Task output directory (e.g. 'output/test_run/local_jabuti_000')",
     )
     parser.add_argument(
@@ -296,7 +296,24 @@ def parse_arguments() -> argparse.Namespace:
         help="Validate parameters and test configuration without launching Docker sandbox",
     )
 
-    return parser.parse_args()
+    parser.add_argument("--akoflow", action="store_true",
+                        help="Use the engine-owned activity workspace for the scripted pilot.")
+    parser.add_argument("--scripted-pilot", action="store_true",
+                        help="Use the offline pilot fixture with --akoflow.")
+    args = parser.parse_args()
+    if args.akoflow != args.scripted_pilot:
+        parser.error("--akoflow and --scripted-pilot must be used together")
+    if args.akoflow:
+        if not args.test_path or not args.task_dir:
+            parser.error("the scripted pilot requires explicit --test_path and --task_dir")
+        if args.output_dir is None:
+            args.output_dir = f"handoff/{args.task_id}"
+    else:
+        if args.output_dir is None:
+            parser.error("the following arguments are required: --output_dir")
+        if args.test_path is None:
+            args.test_path = "./examples/jabuti.jsonl"
+    return args
 
 
 # =============================================================================
@@ -408,6 +425,11 @@ def execute_single_task(args: argparse.Namespace) -> int:
         1 - Aborted / Repeated error / Exception
         2 - Timed out (exceeded max_steps)
     """
+    if getattr(args, "akoflow", False) or getattr(args, "scripted_pilot", False):
+        from akoflow.pilot_runner import execute_scripted_pilot
+
+        return execute_scripted_pilot(args)
+
     output_dir = os.path.abspath(args.output_dir)
     setup_logging(output_dir)
 

@@ -1,0 +1,13 @@
+# First local live-model smoke test
+
+One AkôFlow prediction used Ollama's installed qwen2.5-coder:32b (Q4_K_M) on local_jabuti_016. It ran nine Spider steps in 143 seconds. The model selected a literal permission-denied message. The CSV envelope in the receipt contains that message, with no municipality counts. The workflow completed, and no scientific score was computed. [Evidence and executable diagnostic scripts](live-32b-task016-evidence.zip)
+
+The live exploratory path exposed a mismatch in the pilot permissions. The model inspected the institution schema and tried a join using instituicao and endereco. The pilot reader could SELECT only from mantenedora. PostgreSQL denied the query, and subsequent attempts encountered the same denial. The scripted trial had queried the permitted table directly. The trajectory cannot establish what this model would produce with access to the intended benchmark schema.
+
+The database was a disposable core-14 restore. Both routes qualified their fingerprint, wrong-password, admin-login and write-denial probes. Before inference the local image ran a deterministic tool preflight with an intentional SQL error followed by a successful CSV export. The live task checked the snapshot before and after prediction. The application used Spider's 20-step default, 2,500-token output limit, temperature 0.5 and top_p 0.9. The tool profile restricts SQL and psql syntax, pins the database and reader login, and allows read-only transactions. General Spider action equivalence is unqualified.
+
+The native run was jabuti-local-live016-9dd430dz-r1. Prediction and retention completed on native attempt 1. Application attempt d2e536b8-8188-454a-9d05-87db15e20516 selected the literal. verify.py checked every retained file against the native producer, transfer input and retention manifests, then checked the CSV against the selected literal. verification.json contains the receipt digest.
+
+The 49 monitor samples included the local Ollama process inventory, macOS swap and memory pressure, and Docker memory. Ollama reported 26.30 GiB at 32,768 tokens of context. Host swap rose from zero to a sampled maximum of 14.15 GiB. The prediction container peaked at 133.1 MiB in these samples. Host swap covers the whole Mac. This run demonstrates execution under substantial memory pressure and does not establish multi-task capacity.
+
+Before a scored run, define the benchmark-visible tables and views and grant the disposable reader SELECT across that approved scope while preserving write, credential and gold isolation. Recheck the resulting effective privileges and verify score lineage separately. For another 32B trial, explicitly choose the context length and record it as an experimental parameter.

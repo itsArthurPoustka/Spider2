@@ -1,0 +1,17 @@
+# Local three-task concurrency and interruption test
+
+Three scripted SQL predictions overlapped for 6.32 seconds on AkôFlow Desktop. The clean cohort scored 3/3. A second run failed after an explicit API interruption of producer 001. Its evaluator never started. A third run retried only producer 001 with a new application attempt UUID. [Full run records, logs, fixtures and assertions](cohort-step-1-evidence.zip)
+
+| Run | Evidence |
+| --- | --- |
+| `jabuti-cohort-clean-222a3c0b-run` | Three distinct Docker prediction activities occupied separate scheduling lanes. Their CSVs had three distinct SHA-256 digests. All retained payloads matched producer and evaluator artifact manifests. |
+| `jabuti-cohort-interrupt-222a3c0b-run` | Producers 000 and 002 completed and their sealed artifacts remained readable after retry. AkôFlow acknowledged the native interruption as cancelled and the run ultimately recorded producer 001 as failed. The interrupted application UUID, `69596f36-f68e-4d02-a4d7-42b28c7bb24c`, remained in the native handle log. It had no committed receipt and the evaluator produced no score. |
+| `jabuti-cohort-retry-222a3c0b-run` | A fresh run containing only producer 001 completed with application UUID `0916e73b-252a-43d9-a287-a7f4cf01ee15`. Its payload matched the fixture and native observation manifest. The export records which run was retried. |
+
+The evaluator rejects missing tasks, duplicate application attempt IDs and inconsistent receipts before publishing a complete score. Direct replays using the native run's exported files rejected both a missing task and swapped result CSVs, and neither produced a retained score. A deliberate task marker appended to each otherwise identical SQL output makes swaps observable. Each producer had a single task manifest and private scratch, then published under its own task ID. [Runner](../../methods/spider-agent-jabuti/akoflow/pilot_runner.py) · [Evaluator](../../methods/spider-agent-jabuti/evaluate_local_pilot.py)
+
+The initial control run `jabuti-cohort-clean-143a0f1f-run` completed serially with no core IDs in the manual plan. Explicit lane IDs in the next plan resolved that scheduling issue. Both controls remain in the export. All 27 method unit tests passed.
+
+The run used the disposable seed from the SQL pilot. Build the `cohort-prediction` and `cohort-evaluation` targets from the method directory using the pilot Dockerfile with `--network=none --pull=false`. The archive contains the submitted definitions, plans and real-mode run responses from Desktop's local API, the orchestration script, and the artifact verification script. The scripts use the local port and path from this run. Adapt these to the current Desktop instance and fresh disposable SQL configuration for a rerun. The database, private Docker network and temporary configuration were removed after exporting results. [SQL fixture setup](sql-pilot.md) · [Build targets](../../methods/spider-agent-jabuti/akoflow/pilot_images/Dockerfile)
+
+This gate used an explicit fresh-run retry recorded in the evidence. In-place AkôFlow recovery and rescoring across runs remain unqualified. An interrupted producer's retained evidence consists of native task and handle records and its pre-interruption log. Only a producer that finishes can publish a committed answer. This cohort score validates exact synthetic fixture bytes. General benchmark scoring and arbitrary SQL remain outside this gate.
