@@ -19,6 +19,14 @@ import requests
 import tiktoken
 import signal
 
+from spider_agent.agent.decoding_config import (
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_MAX_TOKENS_PARAM,
+    DEFAULT_TEMPERATURE,
+    DEFAULT_TOP_P,
+    validate_max_tokens_param,
+)
+
 logger = logging.getLogger("api-llms")
 
 
@@ -48,6 +56,7 @@ _LAST_LLM_META: Dict[str, Any] = {
     "provider": None,
     "endpoint": None,
     "retries": 0,
+    "request_params": {},
 }
 
 
@@ -58,7 +67,9 @@ def get_last_llm_usage() -> Dict[str, Optional[int]]:
 
 def get_last_llm_meta() -> Dict[str, Any]:
     """Returns transport and provider metadata from the most recent call_llm() invocation."""
-    return dict(_LAST_LLM_META)
+    meta = dict(_LAST_LLM_META)
+    meta["request_params"] = dict(meta.get("request_params") or {})
+    return meta
 
 
 def _estimate_tokens(text: str) -> int:
@@ -324,22 +335,51 @@ def _call_openai_compatible(
 
     logger.info("Generating content via %s (provider=%s, model=%s)", endpoint, provider, model_name)
 
+    has_explicit_token_param = (
+        "max_tokens_param" in payload and payload["max_tokens_param"] is not None
+    )
+    token_param = (
+        validate_max_tokens_param(payload["max_tokens_param"])
+        if has_explicit_token_param
+        else DEFAULT_MAX_TOKENS_PARAM
+    )
+
+    max_tokens = payload["max_tokens"] if "max_tokens" in payload else DEFAULT_MAX_TOKENS
+    temperature = payload["temperature"] if "temperature" in payload else DEFAULT_TEMPERATURE
+    top_p = payload["top_p"] if "top_p" in payload else DEFAULT_TOP_P
+
     normalized_messages = _normalize_openai_messages(payload.get("messages", []))
     req_payload: Dict[str, Any] = {
         "model": model_name,
         "messages": normalized_messages,
-        "max_tokens": payload.get("max_tokens", 2500),
-        "temperature": payload.get("temperature", 0.5),
-        "top_p": payload.get("top_p", 0.9),
     }
+    if max_tokens is not None:
+        req_payload[token_param] = max_tokens
+    if temperature is not None:
+        req_payload["temperature"] = temperature
+    if top_p is not None:
+        req_payload["top_p"] = top_p
     if payload.get("stop"):
         req_payload["stop"] = payload["stop"]
 
-    if model_name.startswith("o1"):
-        req_payload["max_completion_tokens"] = 10000
+    if not has_explicit_token_param and model_name.startswith("o1"):
+        logger.warning(
+            "Applying legacy o1 parameter rewrite for model=%s; pass explicit max_tokens_param to control wire parameters directly.",
+            model_name,
+        )
+        if "max_tokens" not in payload:
+            req_payload["max_completion_tokens"] = 10000
+        elif max_tokens is not None:
+            req_payload["max_completion_tokens"] = max_tokens
         req_payload.pop("max_tokens", None)
         req_payload.pop("temperature", None)
         req_payload.pop("top_p", None)
+
+    sent_request_params = {
+        k: req_payload[k]
+        for k in ("temperature", "top_p", "max_tokens", "max_completion_tokens")
+        if k in req_payload
+    }
 
     max_retries_raw = payload.get("max_retries")
     if max_retries_raw is None:
@@ -384,6 +424,7 @@ def _call_openai_compatible(
                 "provider": provider,
                 "endpoint": endpoint,
                 "retries": attempt,
+                "request_params": dict(sent_request_params),
             }
             return True, output_message
 
@@ -434,6 +475,7 @@ def call_llm(payload):
         "provider": None,
         "endpoint": None,
         "retries": 0,
+        "request_params": {},
     }
     raw_messages = payload.get("messages") if isinstance(payload, dict) else None
     status, output = _call_llm_inner(payload)

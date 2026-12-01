@@ -26,6 +26,13 @@ if str(METHOD_DIR) not in sys.path:
 from akoflow import benchmark_task, generate_akoflow_workflow, submit_benchmark
 from akoflow.operator import probes, restore
 from provenance.ingest_provenance_sqlite import ingest_run
+from spider_agent.agent.decoding_config import (
+    DecodingConfig,
+    UNSET,
+    VALID_MAX_TOKENS_PARAMS,
+    format_cli_optional_value,
+    resolve_decoding_config,
+)
 
 
 DEFAULT_DAEMON = "akoflow-desktop-akoflow-1"
@@ -39,9 +46,12 @@ NON_SECRET_OPERATOR_FILES = (
     "probes.log",
     "concurrency-probe.json",
 )
-BUILD_CONTEXT_EXCLUDES = frozenset({
+TOP_LEVEL_BUILD_CONTEXT_EXCLUDES = frozenset({
+    "configs",
     "output",
     "logs",
+})
+BUILD_CONTEXT_EXCLUDES = frozenset({
     "__pycache__",
     ".git",
     ".pytest_cache",
@@ -50,6 +60,7 @@ BUILD_CONTEXT_EXCLUDES = frozenset({
     ".DS_Store",
 })
 DB_STATE_SCHEMA_VERSION = "jabuti-db-state-v1"
+DECODING_PROVENANCE_SCHEMA_VERSION = "jabuti-decoding-provenance-v1"
 
 
 @dataclass(frozen=True)
@@ -71,6 +82,9 @@ class ValidatedPlan:
     evaluation_image: Optional[str]
     reuse_db_state: Optional[Dict[str, Any]]
     reuse_db_path: Optional[Path]
+    decoding_config: DecodingConfig
+    decoding_sources: Dict[str, str]
+    model_config_path: Optional[Path]
 
 
 def is_stock_task(task: Mapping[str, Any]) -> bool:
@@ -257,6 +271,23 @@ def validate_plan_inputs(
     if not model.strip() or any(ord(c) < 32 for c in model):
         raise ValueError("--model must be a non-empty string without control characters")
 
+    raw_temp = getattr(args, "temperature", None)
+    raw_top_p = getattr(args, "top_p", None)
+    raw_max_tokens = getattr(args, "max_tokens", None)
+    raw_max_tokens_param = getattr(args, "max_tokens_param", None)
+    raw_model_config = getattr(args, "model_config", None)
+    model_config_path = Path(raw_model_config) if raw_model_config is not None else None
+
+    decoding_config, decoding_sources = resolve_decoding_config(
+        provider=provider,
+        model=model,
+        cli_temperature=UNSET if raw_temp is None else raw_temp,
+        cli_top_p=UNSET if raw_top_p is None else raw_top_p,
+        cli_max_tokens=UNSET if raw_max_tokens is None else raw_max_tokens,
+        cli_max_tokens_param=UNSET if raw_max_tokens_param is None else raw_max_tokens_param,
+        config_path=model_config_path,
+    )
+
     profile = str(args.profile or "core14")
     if profile not in ("core14", "full15"):
         raise ValueError(f"Invalid --profile {profile!r}; expected 'core14' or 'full15'")
@@ -352,6 +383,9 @@ def validate_plan_inputs(
         evaluation_image=eval_img,
         reuse_db_state=reuse_db_state,
         reuse_db_path=reuse_db_path,
+        decoding_config=decoding_config,
+        decoding_sources=decoding_sources,
+        model_config_path=model_config_path,
     )
 
 
@@ -373,12 +407,22 @@ def compute_build_context_tag(context_dir: Path) -> str:
     return hasher.hexdigest()[:12]
 
 
-def _copytree_ignore(_directory: str, entries: List[str]) -> set[str]:
-    ignored = set()
-    for name in entries:
-        if name in BUILD_CONTEXT_EXCLUDES or name.endswith((".pyc", ".pyo")):
-            ignored.add(name)
-    return ignored
+def _make_copytree_ignore(root_dir: Path):
+    resolved_root = root_dir.resolve()
+
+    def _ignore(directory: str, entries: List[str]) -> set[str]:
+        is_root = Path(directory).resolve() == resolved_root
+        ignored = set()
+        for name in entries:
+            if (
+                name in BUILD_CONTEXT_EXCLUDES
+                or (is_root and name in TOP_LEVEL_BUILD_CONTEXT_EXCLUDES)
+                or name.endswith((".pyc", ".pyo"))
+            ):
+                ignored.add(name)
+        return ignored
+
+    return _ignore
 
 
 def prepare_and_build_images(
@@ -397,7 +441,7 @@ def prepare_and_build_images(
         shutil.copytree(
             method_dir,
             ctx_dir,
-            ignore=_copytree_ignore,
+            ignore=_make_copytree_ignore(method_dir),
             dirs_exist_ok=True,
         )
         source_jsonl = ctx_dir / "examples" / "jabuti.jsonl"
@@ -593,6 +637,22 @@ def copy_non_secret_operator_metadata(
     return meta_dir
 
 
+def write_decoding_config_metadata(meta_dir: Path, plan: ValidatedPlan) -> Path:
+    """Write non-secret decoding parameter provenance into <meta_dir>/decoding-config.json."""
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = meta_dir / "decoding-config.json"
+    payload = {
+        "schema_version": DECODING_PROVENANCE_SCHEMA_VERSION,
+        "provider": plan.provider,
+        "model": plan.model,
+        "parameters": plan.decoding_config.to_dict(),
+        "sources": dict(plan.decoding_sources),
+        "model_config_path": str(plan.model_config_path) if plan.model_config_path is not None else None,
+    }
+    dest_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return dest_path
+
+
 def write_db_state_file(
     dest_path: Path,
     *,
@@ -730,6 +790,19 @@ def run_benchmark(
             meta_source_dir = run_dir
             kept_run_dir = run_dir
 
+        print(
+            "Decoding parameters: "
+            f"temperature={format_cli_optional_value(plan.decoding_config.temperature)} ({plan.decoding_sources['temperature']}), "
+            f"top_p={format_cli_optional_value(plan.decoding_config.top_p)} ({plan.decoding_sources['top_p']}), "
+            f"max_tokens={format_cli_optional_value(plan.decoding_config.max_tokens)} ({plan.decoding_sources['max_tokens']}), "
+            f"max_tokens_param={plan.decoding_config.max_tokens_param} ({plan.decoding_sources['max_tokens_param']})"
+        )
+
+        decoding_kwargs: Dict[str, Any] = {}
+        for field_name in ("temperature", "top_p", "max_tokens", "max_tokens_param"):
+            if plan.decoding_sources.get(field_name) != "default":
+                decoding_kwargs[field_name] = getattr(plan.decoding_config, field_name)
+
         workflow = generate_akoflow_workflow.build_benchmark_dag(
             tasks=plan.tasks,
             prediction_image=pred_img,
@@ -744,6 +817,7 @@ def run_benchmark(
             statement_timeout_ms=plan.statement_timeout_ms,
             workflow_name=args.workflow_name,
             psql_timeout_s=plan.psql_timeout_s,
+            **decoding_kwargs,
         )
         workflow_path = run_dir / "workflow.yaml"
         workflow_path.write_text(
@@ -771,11 +845,12 @@ def run_benchmark(
         submit_rc = submit_benchmark.main(submit_argv)
 
         if plan.output_dir.is_dir():
-            copy_non_secret_operator_metadata(
+            meta_dir = copy_non_secret_operator_metadata(
                 meta_source_dir,
                 plan.output_dir,
                 snapshot_fallback=snapshot,
             )
+            write_decoding_config_metadata(meta_dir, plan)
             metadata_copied = True
 
         if args.keep_db and (restore_succeeded or plan.reuse_db_state is not None) and db_name and net_name and snapshot and kept_run_dir:
@@ -809,11 +884,12 @@ def run_benchmark(
         return 0
     finally:
         if not metadata_copied and meta_source_dir is not None and plan.output_dir.is_dir():
-            copy_non_secret_operator_metadata(
+            meta_dir = copy_non_secret_operator_metadata(
                 meta_source_dir,
                 plan.output_dir,
                 snapshot_fallback=snapshot,
             )
+            write_decoding_config_metadata(meta_dir, plan)
         if (
             not db_state_written
             and args.keep_db
@@ -915,6 +991,33 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("--base-url", default=None, help="Optional LLM endpoint base URL override.")
     parser.add_argument("--api-key-env", default=None, help="Override host env var name holding the LLM API key.")
+    parser.add_argument(
+        "--temperature",
+        default=None,
+        help="Sampling temperature in [0.0, 2.0], or 'none' to omit from API request (default: 0.5).",
+    )
+    parser.add_argument(
+        "--top-p",
+        default=None,
+        help="Nucleus sampling top_p in (0.0, 1.0], or 'none' to omit from API request (default: 0.9).",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        default=None,
+        help="Max output tokens (>= 1), or 'none' to omit from API request (default: 2500).",
+    )
+    parser.add_argument(
+        "--max-tokens-param",
+        choices=sorted(VALID_MAX_TOKENS_PARAMS),
+        default=None,
+        help="JSON field name for output token limit (default: max_tokens; use max_completion_tokens for OpenAI reasoning models).",
+    )
+    parser.add_argument(
+        "--model-config",
+        type=Path,
+        default=None,
+        help="Optional YAML/JSON file mapping models/defaults to decoding parameters (CLI flags override file values).",
+    )
     parser.add_argument("--max-steps", type=int, default=20, help="Max ReAct steps per task (default: 20).")
     parser.add_argument("--wall-seconds", type=int, default=600, help="Per-task wall-clock limit in seconds (default: 600).")
     parser.add_argument("--statement-timeout-ms", type=int, default=None, help="PostgreSQL statement_timeout in ms (default: 30000 core14, 60000 full15).")

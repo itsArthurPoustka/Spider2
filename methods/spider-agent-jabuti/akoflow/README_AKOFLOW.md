@@ -86,6 +86,37 @@ export GEMINI_API_KEY="your-key-here"
 
 `run_akoflow_benchmark.py` runs every stage below automatically—including stock-task profile validation, cached image builds, Postgres restore, 16-check security + concurrency probes, DAG submission, native export, attestation, SQLite ingestion (`provenance.db`), and `try/finally` teardown.
 
+**Optional decoding parameters (`--temperature`, `--top-p`, `--max-tokens`, `--max-tokens-param`, `--model-config`):**
+Omitting these flags preserves the built-in defaults (`temperature=0.5`, `top_p=0.9`, `max_tokens=2500`, `max_tokens_param=max_tokens`). Pass `none` to omit a field from the outbound API payload, or load per-model presets from a YAML/JSON file (`CLI flags > model entry > config defaults > built-in defaults`). Combine with `--reuse-db` to sweep decoding settings or models against an already-restored Postgres instance without rebuilding images or restoring the database:
+
+```bash
+# Sweep an OpenAI reasoning model against a kept DB (omits temperature/top_p)
+./spider-env/bin/python methods/spider-agent-jabuti/run_akoflow_benchmark.py \
+  --provider openai \
+  --model o3-mini \
+  --temperature none \
+  --top-p none \
+  --max-tokens 8192 \
+  --max-tokens-param max_completion_tokens \
+  --instances all \
+  --profile full15 \
+  --concurrency 4 \
+  --reuse-db methods/spider-agent-jabuti/output/gemini-full69/db-state.json \
+  --output methods/spider-agent-jabuti/output/o3-mini-full69
+
+# Reuse a shared per-model config with an ad-hoc temperature override
+./spider-env/bin/python methods/spider-agent-jabuti/run_akoflow_benchmark.py \
+  --provider groq \
+  --model llama-3.3-70b-versatile \
+  --model-config methods/spider-agent-jabuti/configs/model_params.example.yaml \
+  --temperature 0.0 \
+  --instances all \
+  --profile full15 \
+  --concurrency 4 \
+  --reuse-db methods/spider-agent-jabuti/output/gemini-full69/db-state.json \
+  --output methods/spider-agent-jabuti/output/llama-3.3-70b-temp0-full69
+```
+
 ---
 
 ## 3. Manual Step-by-Step Operator Path
@@ -140,7 +171,7 @@ This runs 16 route/auth/write/timeout assertions across both network routes plus
   --sql-config-path /etc/akoflow/jabuti-benchmark-connection.json \
   --output_yaml /tmp/jabuti-benchmark-dag.yaml
 ```
-*(Match `--sql-config-path` to the daemon config path printed by `probes.py`. Default per-container memory limit with `--benchmark-dag` is `512Mi`.)*
+*(Match `--sql-config-path` to the daemon config path printed by `probes.py`. Default per-container memory limit with `--benchmark-dag` is `512Mi`. `generate_akoflow_workflow.py --benchmark-dag` also accepts the same optional `--temperature`, `--top-p`, `--max-tokens`, `--max-tokens-param`, and `--model-config` flags and bakes the resolved decoding values directly into the generated workflow YAML.)*
 
 ### Step 5: Submit, Schedule, Export & Attest (`submit_benchmark.py`)
 

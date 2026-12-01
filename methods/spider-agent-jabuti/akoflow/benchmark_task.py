@@ -18,6 +18,17 @@ from uuid import UUID, uuid4
 from akoflow.generate_akoflow_workflow import filter_tasks, load_jabuti_tasks
 from akoflow.pilot_runner import _collect_answer, _write_json
 from spider_agent.agent.agents import PromptAgent
+from spider_agent.agent.decoding_config import (
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_MAX_TOKENS_PARAM,
+    DEFAULT_TEMPERATURE,
+    DEFAULT_TOP_P,
+    VALID_MAX_TOKENS_PARAMS,
+    parse_optional_max_tokens,
+    parse_optional_temperature,
+    parse_optional_top_p,
+    validate_max_tokens_param,
+)
 from spider_agent.agent.models import ProviderInfraError
 from spider_agent.envs.live_activity import LiveActivityEnvironment
 from spider_agent.envs.pilot_shell import connection_config
@@ -372,9 +383,10 @@ def run_benchmark_task(
     base_url: str | None = None,
     bundle_dir: Path = Path("/app/benchmark-input"),
     max_steps: int = 20,
-    max_tokens: int = 2500,
-    temperature: float = 0.5,
-    top_p: float = 0.9,
+    max_tokens: int | None = DEFAULT_MAX_TOKENS,
+    temperature: float | None = DEFAULT_TEMPERATURE,
+    top_p: float | None = DEFAULT_TOP_P,
+    max_tokens_param: str = DEFAULT_MAX_TOKENS_PARAM,
     max_memory_length: int = 25,
     wall_seconds: int = 600,
     statement_timeout_ms: int = 30000,
@@ -382,6 +394,10 @@ def run_benchmark_task(
     handoff_dir: Path | None = None,
 ) -> int:
     """Execute one benchmark task with full snapshot attestation and outcome separation."""
+    temperature = parse_optional_temperature(temperature)
+    top_p = parse_optional_top_p(top_p)
+    max_tokens = parse_optional_max_tokens(max_tokens)
+    max_tokens_param = validate_max_tokens_param(max_tokens_param)
     if wall_seconds <= 0:
         raise ValueError("Expected positive wall_seconds")
     if psql_timeout_s <= 0:
@@ -403,6 +419,7 @@ def run_benchmark_task(
         "max_tokens": max_tokens,
         "temperature": temperature,
         "top_p": top_p,
+        "max_tokens_param": max_tokens_param,
         "max_memory_length": max_memory_length,
         "wall_seconds": wall_seconds,
         "statement_timeout_ms": statement_timeout_ms,
@@ -465,6 +482,7 @@ def run_benchmark_task(
                     max_tokens=max_tokens,
                     top_p=top_p,
                     temperature=temperature,
+                    max_tokens_param=max_tokens_param,
                     use_plan=False,
                 )
             else:
@@ -478,6 +496,7 @@ def run_benchmark_task(
                     max_tokens=max_tokens,
                     top_p=top_p,
                     temperature=temperature,
+                    max_tokens_param=max_tokens_param,
                     use_plan=False,
                 )
 
@@ -605,6 +624,10 @@ def run_benchmark_task(
                         "jabuti:task": task_id,
                         "jabuti:model": model,
                         "jabuti:provider": provider,
+                        "jabuti:temperature": temperature,
+                        "jabuti:top_p": top_p,
+                        "jabuti:max_tokens": max_tokens,
+                        "jabuti:max_tokens_param": max_tokens_param,
                     }
                 },
                 "entity": {
@@ -677,9 +700,15 @@ def main(argv=None) -> int:
     parser.add_argument("--base_url", default=None)
     parser.add_argument("--bundle_dir", type=Path, default=Path("/app/benchmark-input"))
     parser.add_argument("--max_steps", type=int, default=20)
-    parser.add_argument("--max_tokens", type=int, default=2500)
-    parser.add_argument("--temperature", type=float, default=0.5)
-    parser.add_argument("--top_p", type=float, default=0.9)
+    parser.add_argument("--max_tokens", type=parse_optional_max_tokens, default=DEFAULT_MAX_TOKENS)
+    parser.add_argument("--temperature", type=parse_optional_temperature, default=DEFAULT_TEMPERATURE)
+    parser.add_argument("--top_p", type=parse_optional_top_p, default=DEFAULT_TOP_P)
+    parser.add_argument(
+        "--max_tokens_param",
+        type=validate_max_tokens_param,
+        choices=sorted(VALID_MAX_TOKENS_PARAMS),
+        default=DEFAULT_MAX_TOKENS_PARAM,
+    )
     parser.add_argument("--max_memory_length", type=int, default=25)
     parser.add_argument("--wall_seconds", type=int, default=600)
     parser.add_argument("--statement_timeout_ms", type=int, default=30000)
@@ -696,6 +725,7 @@ def main(argv=None) -> int:
         max_tokens=args.max_tokens,
         temperature=args.temperature,
         top_p=args.top_p,
+        max_tokens_param=args.max_tokens_param,
         max_memory_length=args.max_memory_length,
         wall_seconds=args.wall_seconds,
         statement_timeout_ms=args.statement_timeout_ms,

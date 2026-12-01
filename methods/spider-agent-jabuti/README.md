@@ -120,6 +120,62 @@ Key CLI options for `run_akoflow_benchmark.py`:
 - `--wall-seconds`: Per-task wall-clock limit in seconds (default: `600`).
 - `--statement-timeout-ms` / `--psql-timeout-s`: Defaults to `30000` ms / `45` s on `core14`, and `60000` ms / `75` s on `full15`.
 - `--base-url` / `--api-key-env`: Override endpoint URL or host env var name.
+- Optional decoding flags (omitting them preserves the exact existing defaults):
+  - `--temperature`: Sampling temperature in `[0.0, 2.0]`, or `none` to omit from the API request (default: `0.5`).
+  - `--top-p`: Nucleus sampling `top_p` in `(0.0, 1.0]`, or `none` to omit from the API request (default: `0.9`).
+  - `--max-tokens`: Maximum output tokens (`>= 1`), or `none` to omit from the API request (default: `2500`).
+  - `--max-tokens-param`: Output token limit JSON field name: `max_tokens` (default) or `max_completion_tokens` (for OpenAI reasoning models such as `o1`, `o3`, `o4-mini`, `gpt-5`).
+  - `--model-config`: Optional YAML/JSON file mapping model keys (e.g. `provider/model`) and `defaults` to decoding parameters (`CLI flags > model entry > config defaults > built-in defaults`; see [`configs/model_params.example.yaml`](./configs/model_params.example.yaml)).
+
+### Configuring Decoding Parameters (`temperature`, `top_p`, `max_tokens`)
+
+Existing commands that omit decoding flags continue to use the exact built-in defaults (`temperature=0.5`, `top_p=0.9`, `max_tokens=2500`, `max_tokens_param=max_tokens`) with zero extra setup. Passing `none` on the CLI (or `null` in a YAML/JSON `--model-config` file) omits that key from the outbound API payload rather than sending `null`.
+
+```bash
+# 1. Deterministic run with a higher output token budget (Gemini)
+./spider-env/bin/python methods/spider-agent-jabuti/run_akoflow_benchmark.py \
+  --provider gemini \
+  --model gemini-3.1-flash-lite \
+  --temperature 0.0 \
+  --max-tokens 8192 \
+  --instances 0-5 \
+  --concurrency 3 \
+  --output methods/spider-agent-jabuti/output/gemini-temp0-8k
+
+# 2. OpenAI reasoning model (omits temperature/top_p and uses max_completion_tokens)
+./spider-env/bin/python methods/spider-agent-jabuti/run_akoflow_benchmark.py \
+  --provider openai \
+  --model o3-mini \
+  --temperature none \
+  --top-p none \
+  --max-tokens 8192 \
+  --max-tokens-param max_completion_tokens \
+  --instances 0-5 \
+  --concurrency 3 \
+  --output methods/spider-agent-jabuti/output/o3-mini-6tasks
+
+# 3. Models forbidding both temperature and top_p (e.g. Claude via OpenRouter)
+./spider-env/bin/python methods/spider-agent-jabuti/run_akoflow_benchmark.py \
+  --provider openrouter \
+  --model anthropic/claude-sonnet-4 \
+  --temperature 0.2 \
+  --top-p none \
+  --instances 0-5 \
+  --concurrency 3 \
+  --output methods/spider-agent-jabuti/output/claude-sonnet-4-6tasks
+
+# 4. Reusable multi-model config with an ad-hoc CLI override (CLI > model entry > defaults)
+./spider-env/bin/python methods/spider-agent-jabuti/run_akoflow_benchmark.py \
+  --provider openai \
+  --model o3-mini \
+  --model-config methods/spider-agent-jabuti/configs/model_params.example.yaml \
+  --max-tokens 16384 \
+  --instances 0-5 \
+  --concurrency 3 \
+  --output methods/spider-agent-jabuti/output/o3-mini-16k
+```
+
+For reproducibility, the resolved decoding parameters and their resolution sources (`cli`, `model-config:<matched_key>`, `model-config:defaults`, or `default`) are recorded in each task's `receipt.json["parameters"]`, `task_provenance.json`, and `<output>/operator-metadata/decoding-config.json`. The starter file [`configs/model_params.example.yaml`](./configs/model_params.example.yaml) includes example entries for both `gemini/gemini-3.1-flash-lite` and `gemini/gemini-3.5-flash-lite`, as well as `openai/o3-mini`, `openrouter/anthropic/claude-sonnet-4`, `groq/llama-3.3-70b-versatile`, and `ollama/qwen2.5-coder:32b`.
 
 ---
 
@@ -142,7 +198,7 @@ Every `run_akoflow_benchmark.py` run writes a self-contained export directory at
 <output>/
 ├── attestation.json                   # Cohort verification, concurrency metrics, image/schema fingerprints
 ├── provenance.db                      # Queryable SQLite database (auto-ingested)
-├── operator-metadata/                 # Non-secret restore & probe metadata (and db-state.json if --keep-db)
+├── operator-metadata/                 # Non-secret restore, probe & decoding-config.json metadata
 ├── run-metadata.json                  # AkôFlow run metadata
 └── activities/
     ├── <prefix>-predict-local-jabuti-000/
@@ -263,8 +319,11 @@ methods/spider-agent-jabuti/
 │   ├── provenance_queries.py            # 18-query analytical CLI & Python catalog
 │   └── provenance_queries.sql           # Standalone SQL catalog for GUI tools
 │
+├── configs/                             # Optional per-model decoding parameter configs
+│   └── model_params.example.yaml        # Example YAML mapping provider/model keys to decoding params
+│
 ├── spider_agent/                        # Core Spider Agent loop, cloud LLM transport, sandboxed shell
-├── tests/                               # 108 automated unit & integration tests
+├── tests/                               # Automated unit & integration tests
 ├── jabuti_db/                           # Standing PostgreSQL docker-compose & dump loader
 ├── examples/                            # 69 JABUTI-SQL task definitions (jabuti.jsonl + local_jabuti_000..068)
 ├── evaluation/                          # Frozen gold CSVs and extracted predictions
@@ -278,7 +337,7 @@ methods/spider-agent-jabuti/
 
 ## Running the Test Suite
 
-Run all **108** unit tests from an isolated temporary working directory (so test logs do not pollute the repository):
+Run the full unit test suite from an isolated temporary working directory (so test logs do not pollute the repository):
 
 ```bash
 REPO_ROOT="$(pwd)"

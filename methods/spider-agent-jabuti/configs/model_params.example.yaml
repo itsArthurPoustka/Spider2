@@ -1,0 +1,52 @@
+# Example JABUTI-SQL per-model LLM decoding parameter configuration.
+#
+# Precedence (per field):
+#   CLI override > matching `models` entry > `defaults` > built-in defaults
+#
+# Setting `temperature`, `top_p`, or `max_tokens` to `null` omits that field
+# from the outbound JSON request body instead of sending `null`.
+# `max_tokens_param` must be either `max_tokens` or `max_completion_tokens`.
+
+schema_version: jabuti-model-config-v1
+
+defaults:
+  temperature: 0.5
+  top_p: 0.9
+  max_tokens: 2500
+  max_tokens_param: max_tokens
+
+models:
+  # Gemini 3.1 Flash Lite with low temperature and a larger output token budget.
+  gemini/gemini-3.1-flash-lite:
+    temperature: 0.2
+    top_p: 0.95
+    max_tokens: 8192
+
+  # Gemini 3.5 Flash Lite with a larger output token budget; inherits other defaults.
+  gemini/gemini-3.5-flash-lite:
+    max_tokens: 8192
+
+  # OpenAI reasoning models reject temperature/top_p and require max_completion_tokens.
+  openai/o3-mini:
+    temperature: null
+    top_p: null
+    max_tokens: 8192
+    max_tokens_param: max_completion_tokens
+
+  # Claude models via OpenRouter preserve the foreign vendor prefix and omit top_p.
+  openrouter/anthropic/claude-sonnet-4:
+    temperature: 0.2
+    top_p: null
+    max_tokens: 4096
+
+  # Deterministic decoding on Groq.
+  groq/llama-3.3-70b-versatile:
+    temperature: 0.0
+    top_p: 0.9
+    max_tokens: 2500
+
+  # Deterministic decoding on local Ollama.
+  ollama/qwen2.5-coder:32b:
+    temperature: 0.0
+    top_p: 0.9
+    max_tokens: 2500

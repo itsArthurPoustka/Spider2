@@ -442,6 +442,134 @@ class BenchmarkOutcomeSeparationTests(unittest.TestCase):
             roster = json.loads((out / "roster.json").read_text(encoding="utf-8"))
             self.assertEqual(roster["tasks"], ["local_jabuti_000", "local_jabuti_001"])
 
+    def test_decoding_parameters_forwarded_and_recorded_in_receipt_and_provenance(self):
+        for provider, model in (("scripted-sql", "scripted-sql"), ("openai", "gpt-5")):
+            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                bundle, _ = _stage_sample_bundle(root, instances="0")
+                handoff = root / "handoff"
+                mnt_dir = root / "mnt"
+                mnt_dir.mkdir()
+                for name in bt.REAL_RESOURCES:
+                    shutil.copyfile(bundle / "local_jabuti_000" / name, mnt_dir / name)
+
+                cfg = {
+                    "host": "127.0.0.1",
+                    "port": 55432,
+                    "password": "secret",
+                    "llm_api_key": "sk-test",
+                    "snapshot": _sample_snapshot(),
+                }
+                mock_env = MagicMock()
+                mock_env.mnt_dir = str(mnt_dir)
+                mock_env.shell.sql_history = []
+                mock_agent = MagicMock()
+                mock_agent.system_message = "sys"
+                mock_agent.t_llm_ms = 2.0
+                mock_agent.t_db_ms = 1.0
+                mock_agent.tokens_prompt = 10
+                mock_agent.tokens_completion = 5
+                mock_agent.tokens_total = 15
+                mock_agent.llm_retries = 0
+                mock_agent.get_trajectory.return_value = {"Task": "q", "system_message": "sys", "trajectory": []}
+
+                def _fake_run():
+                    (mnt_dir / "chosen.csv").write_text("col\n1\n", encoding="utf-8")
+                    return True, "chosen.csv"
+
+                mock_agent.run.side_effect = _fake_run
+
+                with patch.object(bt, "connection_config", return_value=cfg), \
+                     patch.object(bt, "LiveActivityEnvironment", return_value=mock_env), \
+                     patch.object(bt, "PromptAgent", return_value=mock_agent) as agent_cls:
+                    code = bt.run_benchmark_task(
+                        task_id="local_jabuti_000",
+                        model=model,
+                        provider=provider,
+                        bundle_dir=bundle,
+                        handoff_dir=handoff,
+                        temperature=0.0,
+                        top_p=None,
+                        max_tokens=8192,
+                        max_tokens_param="max_completion_tokens",
+                    )
+
+                self.assertEqual(code, 0)
+                self.assertEqual(agent_cls.call_args.kwargs["temperature"], 0.0)
+                self.assertIsNone(agent_cls.call_args.kwargs["top_p"])
+                self.assertEqual(agent_cls.call_args.kwargs["max_tokens"], 8192)
+                self.assertEqual(agent_cls.call_args.kwargs["max_tokens_param"], "max_completion_tokens")
+
+                out_dir = handoff / "local_jabuti_000"
+                receipt = json.loads((out_dir / "receipt.json").read_text(encoding="utf-8"))
+                self.assertEqual(receipt["parameters"]["temperature"], 0.0)
+                self.assertIsNone(receipt["parameters"]["top_p"])
+                self.assertEqual(receipt["parameters"]["max_tokens"], 8192)
+                self.assertEqual(receipt["parameters"]["max_tokens_param"], "max_completion_tokens")
+
+                prov = json.loads((out_dir / "task_provenance.json").read_text(encoding="utf-8"))
+                activity_attrs = next(iter(prov["activity"].values()))
+                self.assertEqual(activity_attrs["jabuti:temperature"], 0.0)
+                self.assertIsNone(activity_attrs["jabuti:top_p"])
+                self.assertEqual(activity_attrs["jabuti:max_tokens"], 8192)
+                self.assertEqual(activity_attrs["jabuti:max_tokens_param"], "max_completion_tokens")
+
+    def test_cli_parses_optional_decoding_flags(self):
+        with patch.object(bt, "run_benchmark_task", return_value=0) as mock_run:
+            code = bt.main([
+                "--task_id", "local_jabuti_000",
+                "--model", "gpt-5",
+                "--provider", "openai",
+                "--temperature", "0.0",
+                "--top_p", "none",
+                "--max_tokens", "4096",
+                "--max_tokens_param", "max_completion_tokens",
+            ])
+        self.assertEqual(code, 0)
+        kwargs = mock_run.call_args.kwargs
+        self.assertEqual(kwargs["temperature"], 0.0)
+        self.assertIsNone(kwargs["top_p"])
+        self.assertEqual(kwargs["max_tokens"], 4096)
+        self.assertEqual(kwargs["max_tokens_param"], "max_completion_tokens")
+
+        with patch.object(bt, "run_benchmark_task", return_value=0) as mock_run_none:
+            code_none = bt.main([
+                "--task_id", "local_jabuti_000",
+                "--model", "gpt-5",
+                "--provider", "openai",
+                "--temperature", "none",
+                "--max_tokens", "none",
+            ])
+        self.assertEqual(code_none, 0)
+        kwargs_none = mock_run_none.call_args.kwargs
+        self.assertIsNone(kwargs_none["temperature"])
+        self.assertIsNone(kwargs_none["max_tokens"])
+        self.assertEqual(kwargs_none["top_p"], 0.9)
+        self.assertEqual(kwargs_none["max_tokens_param"], "max_tokens")
+
+    def test_fail_fast_validation_before_creating_handoff_dir(self):
+        bad_kwargs_list = [
+            {"temperature": -0.1},
+            {"temperature": 2.5},
+            {"top_p": 0.0},
+            {"top_p": 1.1},
+            {"max_tokens": 0},
+            {"max_tokens": 1.5},
+            {"max_tokens_param": "max_output_tokens"},
+        ]
+        for bad_kwargs in bad_kwargs_list:
+            with self.subTest(bad_kwargs=bad_kwargs), tempfile.TemporaryDirectory() as tmp:
+                handoff = Path(tmp) / "handoff"
+                with self.assertRaises(ValueError):
+                    bt.run_benchmark_task(
+                        task_id="local_jabuti_000",
+                        model="m",
+                        provider="scripted-sql",
+                        handoff_dir=handoff,
+                        **bad_kwargs,
+                    )
+                self.assertFalse(handoff.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

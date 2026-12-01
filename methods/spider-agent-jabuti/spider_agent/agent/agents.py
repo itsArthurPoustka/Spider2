@@ -37,6 +37,7 @@ class PromptAgent:
         max_memory_length=10,
         max_steps=15,
         use_plan=False,
+        max_tokens_param=None,
         *,
         model_call=None,
     ):
@@ -48,6 +49,7 @@ class PromptAgent:
         self.max_tokens = max_tokens
         self.top_p = top_p
         self.temperature = temperature
+        self.max_tokens_param = max_tokens_param
         self.max_memory_length = max_memory_length
         self.max_steps = max_steps
         
@@ -176,7 +178,7 @@ class PromptAgent:
             _t0_llm = time.perf_counter()
             try:
                 call_model = self.model_call if self.model_call is not None else call_llm
-                status, response = call_model({
+                llm_payload = {
                     "model": self.model,
                     "provider": self.provider,
                     "base_url": self.base_url,
@@ -184,8 +186,11 @@ class PromptAgent:
                     "messages": messages,
                     "max_tokens": self.max_tokens,
                     "top_p": self.top_p,
-                    "temperature": self.temperature
-                })
+                    "temperature": self.temperature,
+                }
+                if self.max_tokens_param is not None:
+                    llm_payload["max_tokens_param"] = self.max_tokens_param
+                status, response = call_model(llm_payload)
             finally:
                 self.t_llm_ms += (time.perf_counter() - _t0_llm) * 1000.0
                 if self.model_call is None:

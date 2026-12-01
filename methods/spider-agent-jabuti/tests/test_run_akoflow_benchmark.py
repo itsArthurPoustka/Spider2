@@ -1,9 +1,12 @@
 """Unit tests for the top-level AkôFlow benchmark runner (run_akoflow_benchmark.py)."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -12,6 +15,7 @@ from uuid import uuid4
 
 import run_akoflow_benchmark as runner
 from akoflow import benchmark_task
+from spider_agent.agent.decoding_config import DecodingConfig
 
 
 def _make_snapshot(profile: str = "core14") -> dict:
@@ -600,6 +604,563 @@ class TestBenchmarkOrchestration(unittest.TestCase):
         ])
         with self.assertRaisesRegex(ValueError, "Cannot run --profile full15 against a 'core14' database"):
             runner.validate_plan_inputs(args, environ={})
+
+
+class TestDecodingConfigIntegration(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def _run_mocked_pipeline(
+        self,
+        argv_extra: list[str],
+        *,
+        environ: dict[str, str],
+        submit_rc: int = 0,
+        submit_raises: Exception | None = None,
+        profile: str = "core14",
+        llm_key_value: str | None = None,
+    ):
+        captured_workflow_yaml: list[str] = []
+        stdout_buf = io.StringIO()
+
+        def fake_subprocess_run(cmd, env=None, cwd=None, check=False, capture_output=False, text=False):
+            if cmd[0] == "docker":
+                if cmd[1:3] == ["image", "inspect"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+                if cmd[1] == "inspect":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if len(cmd) >= 3 and cmd[2].endswith("restore.py"):
+                _write_fake_operator_artifacts(Path(env["RUN"]), profile=profile, llm_key=llm_key_value)
+                return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        def fake_submit_main(submit_argv):
+            wf_path = Path(submit_argv[submit_argv.index("--workflow") + 1])
+            captured_workflow_yaml.append(wf_path.read_text(encoding="utf-8"))
+            export_dir = Path(submit_argv[submit_argv.index("--export_dir") + 1])
+            export_dir.mkdir(parents=True, exist_ok=True)
+            if submit_raises is not None:
+                raise submit_raises
+            return submit_rc
+
+        with patch("run_akoflow_benchmark.subprocess.run", side_effect=fake_subprocess_run), \
+             patch("run_akoflow_benchmark.submit_benchmark.main", side_effect=fake_submit_main), \
+             patch("run_akoflow_benchmark.ingest_run", return_value=(2, 4)), \
+             contextlib.redirect_stdout(stdout_buf):
+            args = runner.parse_args(argv_extra)
+            rc = runner.run_benchmark(args, environ=environ)
+
+        return {
+            "rc": rc,
+            "workflow_yaml": captured_workflow_yaml[0] if captured_workflow_yaml else "",
+            "stdout": stdout_buf.getvalue(),
+        }
+
+    def test_defaults_preserved_without_decoding_flags(self):
+        out = self.root / "defaults_out"
+        argv = [
+            "--provider", "gemini",
+            "--model", "gemini-3.1-flash-lite",
+            "--instances", "0-1",
+            "--prediction-image", "pred:v1",
+            "--evaluation-image", "eval:v1",
+            "--output", str(out),
+        ]
+        env = {"GEMINI_API_KEY": "AIza-secret-default-test"}
+        plan = runner.validate_plan_inputs(runner.parse_args(argv), environ=env)
+        self.assertEqual(
+            plan.decoding_config,
+            DecodingConfig(temperature=0.5, top_p=0.9, max_tokens=2500, max_tokens_param="max_tokens"),
+        )
+        self.assertEqual(
+            plan.decoding_sources,
+            {
+                "temperature": "default",
+                "top_p": "default",
+                "max_tokens": "default",
+                "max_tokens_param": "default",
+            },
+        )
+        self.assertIsNone(plan.model_config_path)
+
+        res = self._run_mocked_pipeline(argv, environ=env, llm_key_value="AIza-secret-default-test")
+        self.assertEqual(res["rc"], 0)
+        self.assertNotIn("--temperature", res["workflow_yaml"])
+        self.assertNotIn("--top_p", res["workflow_yaml"])
+        self.assertNotIn("--max_tokens", res["workflow_yaml"])
+        self.assertNotIn("--max_tokens_param", res["workflow_yaml"])
+        self.assertIn(
+            "Decoding parameters: temperature=0.5 (default), top_p=0.9 (default), "
+            "max_tokens=2500 (default), max_tokens_param=max_tokens (default)",
+            res["stdout"],
+        )
+
+        decoding_meta_path = out / "operator-metadata" / "decoding-config.json"
+        self.assertTrue(decoding_meta_path.is_file())
+        raw_text = decoding_meta_path.read_text(encoding="utf-8")
+        self.assertNotIn("AIza-secret-default-test", raw_text)
+        self.assertNotIn("reader-secret", raw_text)
+        payload = json.loads(raw_text)
+        self.assertEqual(payload, {
+            "schema_version": runner.DECODING_PROVENANCE_SCHEMA_VERSION,
+            "provider": "gemini",
+            "model": "gemini-3.1-flash-lite",
+            "parameters": {
+                "temperature": 0.5,
+                "top_p": 0.9,
+                "max_tokens": 2500,
+                "max_tokens_param": "max_tokens",
+            },
+            "sources": {
+                "temperature": "default",
+                "top_p": "default",
+                "max_tokens": "default",
+                "max_tokens_param": "default",
+            },
+            "model_config_path": None,
+        })
+
+    def test_direct_cli_decoding_flags(self):
+        out = self.root / "cli_flags_out"
+        argv = [
+            "--provider", "openai",
+            "--model", "o3-mini",
+            "--instances", "0-1",
+            "--temperature", "0.0",
+            "--top-p", "none",
+            "--max-tokens", "8192",
+            "--max-tokens-param", "max_completion_tokens",
+            "--prediction-image", "pred:v1",
+            "--evaluation-image", "eval:v1",
+            "--output", str(out),
+        ]
+        env = {"OPENAI_API_KEY": "sk-secret-cli-test"}
+        plan = runner.validate_plan_inputs(runner.parse_args(argv), environ=env)
+        self.assertEqual(
+            plan.decoding_config,
+            DecodingConfig(
+                temperature=0.0,
+                top_p=None,
+                max_tokens=8192,
+                max_tokens_param="max_completion_tokens",
+            ),
+        )
+        self.assertEqual(
+            plan.decoding_sources,
+            {
+                "temperature": "cli",
+                "top_p": "cli",
+                "max_tokens": "cli",
+                "max_tokens_param": "cli",
+            },
+        )
+
+        res = self._run_mocked_pipeline(argv, environ=env, llm_key_value="sk-secret-cli-test")
+        self.assertEqual(res["rc"], 0)
+        self.assertIn(
+            "--temperature 0.0 --top_p none --max_tokens 8192 --max_tokens_param max_completion_tokens",
+            res["workflow_yaml"],
+        )
+        self.assertIn(
+            "Decoding parameters: temperature=0.0 (cli), top_p=none (cli), "
+            "max_tokens=8192 (cli), max_tokens_param=max_completion_tokens (cli)",
+            res["stdout"],
+        )
+
+        decoding_meta_path = out / "operator-metadata" / "decoding-config.json"
+        raw_text = decoding_meta_path.read_text(encoding="utf-8")
+        self.assertNotIn("sk-secret-cli-test", raw_text)
+        payload = json.loads(raw_text)
+        self.assertEqual(payload["parameters"], {
+            "temperature": 0.0,
+            "top_p": None,
+            "max_tokens": 8192,
+            "max_tokens_param": "max_completion_tokens",
+        })
+        self.assertEqual(payload["sources"], {
+            "temperature": "cli",
+            "top_p": "cli",
+            "max_tokens": "cli",
+            "max_tokens_param": "cli",
+        })
+
+    def test_model_config_and_cli_override_precedence(self):
+        example_yaml = runner.METHOD_DIR / "configs" / "model_params.example.yaml"
+        self.assertTrue(example_yaml.is_file())
+        env = {"OPENAI_API_KEY": "sk-secret-cfg-test"}
+
+        # 1. Pure example YAML config for openai/o3-mini
+        out_yaml = self.root / "o3_yaml_out"
+        argv_yaml = [
+            "--provider", "openai",
+            "--model", "o3-mini",
+            "--instances", "0-1",
+            "--model-config", str(example_yaml),
+            "--prediction-image", "pred:v1",
+            "--evaluation-image", "eval:v1",
+            "--output", str(out_yaml),
+        ]
+        plan_yaml = runner.validate_plan_inputs(runner.parse_args(argv_yaml), environ=env)
+        self.assertEqual(
+            plan_yaml.decoding_config,
+            DecodingConfig(
+                temperature=None,
+                top_p=None,
+                max_tokens=8192,
+                max_tokens_param="max_completion_tokens",
+            ),
+        )
+        self.assertEqual(
+            plan_yaml.decoding_sources,
+            {
+                "temperature": "model-config:openai/o3-mini",
+                "top_p": "model-config:openai/o3-mini",
+                "max_tokens": "model-config:openai/o3-mini",
+                "max_tokens_param": "model-config:openai/o3-mini",
+            },
+        )
+        self.assertEqual(plan_yaml.model_config_path, example_yaml)
+
+        # 2. Example YAML + CLI --max-tokens 4096 override
+        out_override = self.root / "o3_override_out"
+        argv_override = [
+            "--provider", "openai",
+            "--model", "o3-mini",
+            "--instances", "0-1",
+            "--model-config", str(example_yaml),
+            "--max-tokens", "4096",
+            "--prediction-image", "pred:v1",
+            "--evaluation-image", "eval:v1",
+            "--output", str(out_override),
+        ]
+        plan_override = runner.validate_plan_inputs(runner.parse_args(argv_override), environ=env)
+        self.assertEqual(
+            plan_override.decoding_config,
+            DecodingConfig(
+                temperature=None,
+                top_p=None,
+                max_tokens=4096,
+                max_tokens_param="max_completion_tokens",
+            ),
+        )
+        self.assertEqual(
+            plan_override.decoding_sources,
+            {
+                "temperature": "model-config:openai/o3-mini",
+                "top_p": "model-config:openai/o3-mini",
+                "max_tokens": "cli",
+                "max_tokens_param": "model-config:openai/o3-mini",
+            },
+        )
+        res = self._run_mocked_pipeline(argv_override, environ=env, llm_key_value="sk-secret-cfg-test")
+        self.assertEqual(res["rc"], 0)
+        self.assertIn(
+            "--temperature none --top_p none --max_tokens 4096 --max_tokens_param max_completion_tokens",
+            res["workflow_yaml"],
+        )
+        payload = json.loads((out_override / "operator-metadata" / "decoding-config.json").read_text(encoding="utf-8"))
+        self.assertEqual(payload["parameters"]["max_tokens"], 4096)
+        self.assertIsNone(payload["parameters"]["temperature"])
+        self.assertIsNone(payload["parameters"]["top_p"])
+        self.assertEqual(payload["parameters"]["max_tokens_param"], "max_completion_tokens")
+        self.assertEqual(payload["sources"]["max_tokens"], "cli")
+        self.assertEqual(payload["sources"]["temperature"], "model-config:openai/o3-mini")
+        self.assertEqual(payload["model_config_path"], str(example_yaml))
+
+        # 3. Temp JSON config with defaults + model entry + CLI override
+        tmp_json = self.root / "custom_decoding.json"
+        tmp_json.write_text(
+            json.dumps({
+                "schema_version": "jabuti-model-config-v1",
+                "defaults": {"temperature": 0.1},
+                "models": {
+                    "openai/o3-mini": {
+                        "temperature": None,
+                        "top_p": None,
+                        "max_tokens": 8192,
+                        "max_tokens_param": "max_completion_tokens",
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        out_json = self.root / "o3_json_out"
+        plan_json = runner.validate_plan_inputs(
+            runner.parse_args([
+                "--provider", "openai",
+                "--model", "o3-mini",
+                "--instances", "0-1",
+                "--model-config", str(tmp_json),
+                "--max-tokens", "4096",
+                "--output", str(out_json),
+            ]),
+            environ=env,
+        )
+        self.assertEqual(
+            plan_json.decoding_config,
+            DecodingConfig(
+                temperature=None,
+                top_p=None,
+                max_tokens=4096,
+                max_tokens_param="max_completion_tokens",
+            ),
+        )
+        self.assertEqual(plan_json.decoding_sources["max_tokens"], "cli")
+        self.assertEqual(plan_json.decoding_sources["temperature"], "model-config:openai/o3-mini")
+
+        # 4. Temp YAML config with defaults fallback + built-in fallback
+        tmp_yaml = self.root / "custom_defaults.yaml"
+        tmp_yaml.write_text(
+            "schema_version: jabuti-model-config-v1\n"
+            "defaults:\n"
+            "  temperature: 0.2\n",
+            encoding="utf-8",
+        )
+        plan_defaults_yaml = runner.validate_plan_inputs(
+            runner.parse_args([
+                "--provider", "scripted-sql",
+                "--model", "fixture:benchmark-sql",
+                "--instances", "0-1",
+                "--model-config", str(tmp_yaml),
+                "--output", str(self.root / "yaml_defaults_out"),
+            ]),
+            environ={},
+        )
+        self.assertEqual(plan_defaults_yaml.decoding_config.temperature, 0.2)
+        self.assertEqual(plan_defaults_yaml.decoding_sources["temperature"], "model-config:defaults")
+        self.assertEqual(plan_defaults_yaml.decoding_sources["top_p"], "default")
+
+    def test_fail_fast_validation_before_docker_or_postgres(self):
+        missing_cfg = self.root / "does_not_exist.yaml"
+        malformed_cfg = self.root / "malformed.json"
+        malformed_cfg.write_text("{not valid json", encoding="utf-8")
+
+        cases = [
+            ("temp_out_of_range", ["--temperature", "3.0"]),
+            ("top_p_zero", ["--top-p", "0"]),
+            ("max_tokens_zero", ["--max-tokens", "0"]),
+            ("missing_model_config", ["--model-config", str(missing_cfg)]),
+            ("malformed_model_config", ["--model-config", str(malformed_cfg)]),
+        ]
+        for label, extra_flags in cases:
+            with self.subTest(case=label):
+                out = self.root / f"fail_fast_{label}"
+                err_buf = io.StringIO()
+                with patch("run_akoflow_benchmark.subprocess.run") as sub_run, \
+                     contextlib.redirect_stderr(err_buf):
+                    rc = runner.main([
+                        "--provider", "scripted-sql",
+                        "--model", "fixture:benchmark-sql",
+                        "--instances", "0-1",
+                        "--output", str(out),
+                        *extra_flags,
+                    ])
+                self.assertEqual(rc, 1)
+                sub_run.assert_not_called()
+                self.assertFalse(out.exists())
+                self.assertIn("ERROR:", err_buf.getvalue())
+
+    def test_configs_excluded_from_docker_build_context_tag(self):
+        self.assertIn("configs", runner.TOP_LEVEL_BUILD_CONTEXT_EXCLUDES)
+        self.assertNotIn("configs", runner.BUILD_CONTEXT_EXCLUDES)
+
+        staged_method = self.root / "method_copy"
+        shutil.copytree(
+            runner.METHOD_DIR,
+            staged_method,
+            ignore=shutil.ignore_patterns("output", "logs", "__pycache__", ".git", ".pytest_cache", ".mypy_cache"),
+        )
+        ignore_fn = runner._make_copytree_ignore(staged_method)
+        self.assertIn(
+            "configs",
+            ignore_fn(str(staged_method), ["configs", "akoflow", "run_akoflow_benchmark.py"]),
+        )
+        self.assertNotIn(
+            "configs",
+            ignore_fn(str(staged_method / "spider_agent"), ["configs", "agent", "__init__.py"]),
+        )
+
+        args = runner.parse_args([
+            "--provider", "scripted-sql",
+            "--model", "fixture:benchmark-sql",
+            "--instances", "0-1",
+            "--output", str(self.root / "tag_out"),
+        ])
+        plan = runner.validate_plan_inputs(args, environ={}, method_dir=staged_method)
+
+        def fake_inspect_ok(cmd, cwd=None, check=False, capture_output=False, text=False):
+            return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+
+        with patch("run_akoflow_benchmark.subprocess.run", side_effect=fake_inspect_ok):
+            pred1, eval1, ctx1 = runner.prepare_and_build_images(plan, method_dir=staged_method)
+        try:
+            self.assertIsNotNone(ctx1)
+            self.assertFalse((ctx1 / "configs").exists())
+            self.assertTrue((ctx1 / "spider_agent" / "configs" / "__init__.py").is_file())
+            self.assertTrue((ctx1 / "spider_agent" / "configs" / "general.py").is_file())
+            self.assertTrue((ctx1 / "spider_agent" / "agent" / "decoding_config.py").is_file())
+            tag1 = runner.compute_build_context_tag(ctx1)
+        finally:
+            if ctx1 is not None:
+                shutil.rmtree(ctx1, ignore_errors=True)
+
+        # Create and modify files under top-level configs/ inside the method directory
+        configs_dir = staged_method / "configs"
+        configs_dir.mkdir(exist_ok=True)
+        (configs_dir / "sweep_override.yaml").write_text(
+            "schema_version: jabuti-model-config-v1\ndefaults:\n  temperature: 0.0\n",
+            encoding="utf-8",
+        )
+        example_copy = configs_dir / "model_params.example.yaml"
+        example_copy.write_text("# modified config file\n", encoding="utf-8")
+
+        with patch("run_akoflow_benchmark.subprocess.run", side_effect=fake_inspect_ok):
+            pred2, eval2, ctx2 = runner.prepare_and_build_images(plan, method_dir=staged_method)
+        try:
+            self.assertIsNotNone(ctx2)
+            self.assertFalse((ctx2 / "configs").exists())
+            self.assertTrue((ctx2 / "spider_agent" / "configs" / "__init__.py").is_file())
+            self.assertTrue((ctx2 / "spider_agent" / "configs" / "general.py").is_file())
+            self.assertTrue((ctx2 / "spider_agent" / "agent" / "decoding_config.py").is_file())
+            tag2 = runner.compute_build_context_tag(ctx2)
+        finally:
+            if ctx2 is not None:
+                shutil.rmtree(ctx2, ignore_errors=True)
+
+        self.assertEqual(tag1, tag2)
+        self.assertEqual(pred1, pred2)
+        self.assertEqual(eval1, eval2)
+
+        # Modifying nested spider_agent/configs/general.py MUST remain in context and change the tag
+        nested_general = staged_method / "spider_agent" / "configs" / "general.py"
+        nested_general.write_text(
+            nested_general.read_text(encoding="utf-8") + "\n# tag sensitivity check\n",
+            encoding="utf-8",
+        )
+        with patch("run_akoflow_benchmark.subprocess.run", side_effect=fake_inspect_ok):
+            pred3, eval3, ctx3 = runner.prepare_and_build_images(plan, method_dir=staged_method)
+        try:
+            self.assertIsNotNone(ctx3)
+            self.assertTrue((ctx3 / "spider_agent" / "configs" / "general.py").is_file())
+            tag3 = runner.compute_build_context_tag(ctx3)
+        finally:
+            if ctx3 is not None:
+                shutil.rmtree(ctx3, ignore_errors=True)
+
+        self.assertNotEqual(tag1, tag3)
+        self.assertNotEqual(pred1, pred3)
+        self.assertNotEqual(eval1, eval3)
+
+    def test_reuse_db_sweep_updates_decoding_flags_without_restore(self):
+        kept_run_dir = self.root / "kept_db_run"
+        kept_run_dir.mkdir()
+        snap = _write_fake_operator_artifacts(kept_run_dir, profile="core14", llm_key="AIza-old-key")
+        state_file = self.root / "db-state.json"
+        runner.write_db_state_file(
+            state_file,
+            db_name="jabuti-bench-sweep",
+            net_name="jabuti-bench-sweep-net",
+            profile="core14",
+            statement_timeout="30s",
+            run_dir=kept_run_dir,
+            snapshot=snap,
+        )
+
+        expected_snap_bytes = (
+            f"jabuti_sql|pilot_reader|{snap['server_version_num']}|{snap['schema_fingerprint']}|t\n"
+        ).encode("utf-8")
+        sub_calls: list[list[str]] = []
+        captured_workflow_yaml: list[str] = []
+
+        def fake_sub(cmd, env=None, cwd=None, check=False, capture_output=False, text=False):
+            sub_calls.append(list(cmd))
+            if cmd[0] == "docker" and cmd[1] == "inspect":
+                return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        def fake_submit(submit_argv):
+            wf_path = Path(submit_argv[submit_argv.index("--workflow") + 1])
+            captured_workflow_yaml.append(wf_path.read_text(encoding="utf-8"))
+            exp = Path(submit_argv[submit_argv.index("--export_dir") + 1])
+            exp.mkdir(parents=True, exist_ok=True)
+            return 0
+
+        out_sweep = self.root / "sweep_temp0"
+        with patch("run_akoflow_benchmark.subprocess.run", side_effect=fake_sub), \
+             patch(
+                 "run_akoflow_benchmark.probes._run_psql_probe",
+                 return_value=subprocess.CompletedProcess(["psql"], 0, stdout=expected_snap_bytes, stderr=b""),
+             ), \
+             patch("run_akoflow_benchmark.probes.install_daemon_config"), \
+             patch("run_akoflow_benchmark.submit_benchmark.main", side_effect=fake_submit), \
+             patch("run_akoflow_benchmark.ingest_run", return_value=(2, 4)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            args = runner.parse_args([
+                "--provider", "groq",
+                "--model", "llama-3.3-70b-versatile",
+                "--instances", "0-1",
+                "--profile", "core14",
+                "--reuse-db", str(state_file),
+                "--temperature", "0.0",
+                "--max-tokens", "4096",
+                "--prediction-image", "pred:v1",
+                "--evaluation-image", "eval:v1",
+                "--output", str(out_sweep),
+            ])
+            rc = runner.run_benchmark(args, environ={"GROQ_API_KEY": "gsk-sweep-secret"})
+
+        self.assertEqual(rc, 0)
+        self.assertFalse(any(len(c) >= 3 and c[2].endswith(("restore.py", "probes.py")) for c in sub_calls))
+        wf_yaml = captured_workflow_yaml[0]
+        self.assertIn("--temperature 0.0 --max_tokens 4096", wf_yaml)
+        self.assertNotIn("--top_p", wf_yaml)
+        self.assertNotIn("--max_tokens_param", wf_yaml)
+
+        decoding_meta_path = out_sweep / "operator-metadata" / "decoding-config.json"
+        self.assertTrue(decoding_meta_path.is_file())
+        raw_text = decoding_meta_path.read_text(encoding="utf-8")
+        self.assertNotIn("gsk-sweep-secret", raw_text)
+        payload = json.loads(raw_text)
+        self.assertEqual(payload["parameters"], {
+            "temperature": 0.0,
+            "top_p": 0.9,
+            "max_tokens": 4096,
+            "max_tokens_param": "max_tokens",
+        })
+        self.assertEqual(payload["sources"], {
+            "temperature": "cli",
+            "top_p": "default",
+            "max_tokens": "cli",
+            "max_tokens_param": "default",
+        })
+
+    def test_decoding_metadata_preserved_when_submit_raises(self):
+        out = self.root / "submit_exc_out"
+        with self.assertRaisesRegex(RuntimeError, "daemon timeout"):
+            self._run_mocked_pipeline(
+                [
+                    "--provider", "groq",
+                    "--model", "llama-3.3-70b-versatile",
+                    "--instances", "0-1",
+                    "--temperature", "0.0",
+                    "--prediction-image", "pred:v1",
+                    "--evaluation-image", "eval:v1",
+                    "--output", str(out),
+                ],
+                environ={"GROQ_API_KEY": "gsk-exc-secret"},
+                submit_raises=RuntimeError("daemon timeout"),
+                llm_key_value="gsk-exc-secret",
+            )
+        decoding_meta_path = out / "operator-metadata" / "decoding-config.json"
+        self.assertTrue(decoding_meta_path.is_file())
+        raw_text = decoding_meta_path.read_text(encoding="utf-8")
+        self.assertNotIn("gsk-exc-secret", raw_text)
+        payload = json.loads(raw_text)
+        self.assertEqual(payload["parameters"]["temperature"], 0.0)
+        self.assertEqual(payload["sources"]["temperature"], "cli")
 
 
 if __name__ == "__main__":

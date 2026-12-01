@@ -39,6 +39,21 @@ from typing import Any, Dict, List, Optional
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = os.path.dirname(SCRIPT_DIR) if os.path.basename(SCRIPT_DIR) == "akoflow" else SCRIPT_DIR
 DEFAULT_OUTPUT_YAML = os.path.join(SCRIPT_DIR if os.path.basename(SCRIPT_DIR) == "akoflow" else os.path.join(SCRIPT_DIR, "akoflow"), "workflow_jabuti.yaml")
+
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from spider_agent.agent.decoding_config import (
+    DEFAULT_MAX_TOKENS_PARAM,
+    UNSET,
+    VALID_MAX_TOKENS_PARAMS,
+    format_cli_optional_value,
+    parse_optional_max_tokens,
+    parse_optional_temperature,
+    parse_optional_top_p,
+    resolve_decoding_config,
+    validate_max_tokens_param,
+)
 ALLOWED_BENCHMARK_PROVIDERS = frozenset(
     {"scripted-sql", "ollama", "groq", "openai", "openai_compatible", "openrouter", "together", "deepseek", "gemini"}
 )
@@ -356,6 +371,10 @@ def build_benchmark_dag(
     statement_timeout_ms: int = 30000,
     workflow_name: Optional[str] = None,
     psql_timeout_s: Optional[int] = None,
+    temperature: Any = UNSET,
+    top_p: Any = UNSET,
+    max_tokens: Any = UNSET,
+    max_tokens_param: Any = UNSET,
 ) -> Dict[str, Any]:
     """Build a parallel fan-out/fan-in benchmark DAG with separate prediction and evaluation images."""
     if not tasks:
@@ -385,6 +404,12 @@ def build_benchmark_dag(
         raise ValueError("max_steps, wall_seconds, and statement_timeout_ms must be positive")
     if psql_timeout_s is not None and (isinstance(psql_timeout_s, bool) or psql_timeout_s <= 0):
         raise ValueError("psql_timeout_s must be positive")
+    resolved_temp = parse_optional_temperature(temperature) if temperature is not UNSET else UNSET
+    resolved_top_p = parse_optional_top_p(top_p) if top_p is not UNSET else UNSET
+    resolved_max_tokens = parse_optional_max_tokens(max_tokens) if max_tokens is not UNSET else UNSET
+    resolved_max_tokens_param = (
+        validate_max_tokens_param(max_tokens_param) if max_tokens_param is not UNSET else UNSET
+    )
 
     task_ids: List[str] = []
     seen_ids = set()
@@ -414,6 +439,14 @@ def build_benchmark_dag(
         ])
         if psql_timeout_s is not None:
             cmd_parts.extend(["--psql_timeout_s", str(int(psql_timeout_s))])
+        if temperature is not UNSET:
+            cmd_parts.extend(["--temperature", format_cli_optional_value(resolved_temp)])
+        if top_p is not UNSET:
+            cmd_parts.extend(["--top_p", format_cli_optional_value(resolved_top_p)])
+        if max_tokens is not UNSET:
+            cmd_parts.extend(["--max_tokens", format_cli_optional_value(resolved_max_tokens)])
+        if max_tokens_param is not UNSET and resolved_max_tokens_param != DEFAULT_MAX_TOKENS_PARAM:
+            cmd_parts.extend(["--max_tokens_param", resolved_max_tokens_param])
         activities.append({
             "name": f"predict-{tid}",
             "image": prediction_image,
@@ -617,6 +650,37 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--statement-timeout-ms", type=int, default=None, help="PostgreSQL statement_timeout in ms for --benchmark-dag (default: 30000).")
     parser.add_argument("--psql-timeout-s", type=int, default=None, help="Subprocess timeout in seconds for psql queries in --benchmark-dag (default: 45).")
     parser.add_argument("--workflow-name", type=str, default=None, help="Custom workflow name for --benchmark-dag.")
+    parser.add_argument(
+        "--temperature",
+        type=str,
+        default=None,
+        help="Sampling temperature in [0.0, 2.0], or 'none' to omit from API request (--benchmark-dag only; default: 0.5).",
+    )
+    parser.add_argument(
+        "--top-p",
+        type=str,
+        default=None,
+        help="Nucleus sampling top_p in (0.0, 1.0], or 'none' to omit from API request (--benchmark-dag only; default: 0.9).",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=str,
+        default=None,
+        help="Max output tokens (>= 1), or 'none' to omit from API request (--benchmark-dag only; default: 2500).",
+    )
+    parser.add_argument(
+        "--max-tokens-param",
+        type=str,
+        choices=sorted(VALID_MAX_TOKENS_PARAMS),
+        default=None,
+        help="JSON field name for output token limit (--benchmark-dag only; default: max_tokens).",
+    )
+    parser.add_argument(
+        "--model-config",
+        type=str,
+        default=None,
+        help="Optional YAML/JSON model decoding config file (--benchmark-dag only; CLI flags override file values).",
+    )
     return parser.parse_args(argv)
 
 
@@ -631,11 +695,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.statement_timeout_ms,
             args.psql_timeout_s,
             args.workflow_name,
+            args.temperature,
+            args.top_p,
+            args.max_tokens,
+            args.max_tokens_param,
+            args.model_config,
         )
         if not args.benchmark_dag and any(v is not None for v in benchmark_only_flags):
             raise ValueError(
                 "--provider, --base-url, --max-steps, --wall-seconds, "
-                "--statement-timeout-ms, --psql-timeout-s, and --workflow-name require --benchmark-dag"
+                "--statement-timeout-ms, --psql-timeout-s, --workflow-name, "
+                "--temperature, --top-p, --max-tokens, --max-tokens-param, "
+                "and --model-config require --benchmark-dag"
             )
         if args.sql_config_path is not None and not (
             args.local_sql_pilot or args.local_real_task or args.benchmark_dag
@@ -646,13 +717,56 @@ def main(argv: Optional[List[str]] = None) -> int:
                 raise ValueError("--image cannot be used with --benchmark-dag; specify --prediction-image and --evaluation-image")
             all_tasks = load_jabuti_tasks("examples/jabuti.jsonl" if args.jabuti_jsonl is None else args.jabuti_jsonl)
             selected_tasks = filter_tasks(all_tasks, "all" if args.instances is None else args.instances)
+            provider = "groq" if args.provider is None else args.provider
+            decoding_kwargs: Dict[str, Any] = {}
+            if any(
+                v is not None
+                for v in (
+                    args.temperature,
+                    args.top_p,
+                    args.max_tokens,
+                    args.max_tokens_param,
+                    args.model_config,
+                )
+            ):
+                resolved_decoding, decoding_sources = resolve_decoding_config(
+                    provider=provider,
+                    model=args.model or "",
+                    cli_temperature=UNSET if args.temperature is None else args.temperature,
+                    cli_top_p=UNSET if args.top_p is None else args.top_p,
+                    cli_max_tokens=UNSET if args.max_tokens is None else args.max_tokens,
+                    cli_max_tokens_param=UNSET if args.max_tokens_param is None else args.max_tokens_param,
+                    config_path=args.model_config,
+                )
+                decoding_kwargs = {
+                    "temperature": (
+                        resolved_decoding.temperature
+                        if decoding_sources["temperature"] != "default"
+                        else UNSET
+                    ),
+                    "top_p": (
+                        resolved_decoding.top_p
+                        if decoding_sources["top_p"] != "default"
+                        else UNSET
+                    ),
+                    "max_tokens": (
+                        resolved_decoding.max_tokens
+                        if decoding_sources["max_tokens"] != "default"
+                        else UNSET
+                    ),
+                    "max_tokens_param": (
+                        resolved_decoding.max_tokens_param
+                        if decoding_sources["max_tokens_param"] != "default"
+                        else UNSET
+                    ),
+                }
             workflow = build_benchmark_dag(
                 tasks=selected_tasks,
                 prediction_image=args.prediction_image,
                 evaluation_image=args.evaluation_image,
                 sql_config_path=args.sql_config_path,
                 model=args.model,
-                provider="groq" if args.provider is None else args.provider,
+                provider=provider,
                 base_url=args.base_url,
                 namespace=args.namespace,
                 cpu_limit=args.cpu_limit,
@@ -662,6 +776,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 statement_timeout_ms=30000 if args.statement_timeout_ms is None else args.statement_timeout_ms,
                 workflow_name=args.workflow_name,
                 psql_timeout_s=args.psql_timeout_s,
+                **decoding_kwargs,
             )
             output = args.output_yaml or os.path.join(SCRIPT_DIR, "workflow_benchmark_dag.yaml")
             write_workflow_yaml(workflow, output)

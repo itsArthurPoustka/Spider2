@@ -776,5 +776,236 @@ class TestGeminiBenchmarkAndCore14(unittest.TestCase):
             self.assertNotIn("predict-local_jabuti_068", yaml_text)
 
 
+class TestDecodingTransportAndAgentForwarding(unittest.TestCase):
+    def _ok_response(self, model="o3-mini"):
+        return _make_response(
+            200,
+            {
+                "model": model,
+                "system_fingerprint": "fp_dec",
+                "choices": [{"message": {"content": 'Thought: done\nAction: Terminate(output="result.csv")'}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+            },
+        )
+
+    @patch("spider_agent.agent.models.requests.post")
+    def test_temperature_zero_preserved_and_meta_request_params_recorded(self, mock_post):
+        mock_post.return_value = self._ok_response("llama-3.3-70b-versatile")
+
+        ok, _ = call_llm(
+            {
+                "model": "groq/llama-3.3-70b-versatile",
+                "api_key": "gsk_test",
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "SELECT 1"}]}],
+                "temperature": 0.0,
+                "top_p": 0.9,
+                "max_tokens": 2500,
+            }
+        )
+
+        self.assertTrue(ok)
+        sent_json = mock_post.call_args.kwargs["json"]
+        self.assertIn("temperature", sent_json)
+        self.assertEqual(sent_json["temperature"], 0.0)
+        self.assertEqual(sent_json["top_p"], 0.9)
+        self.assertEqual(sent_json["max_tokens"], 2500)
+        self.assertNotIn("max_completion_tokens", sent_json)
+
+        meta = get_last_llm_meta()
+        self.assertEqual(
+            meta["request_params"],
+            {"temperature": 0.0, "top_p": 0.9, "max_tokens": 2500},
+        )
+
+    @patch("spider_agent.agent.models.requests.post")
+    def test_explicit_none_omits_decoding_keys_from_wire_body(self, mock_post):
+        mock_post.return_value = self._ok_response("o3-mini")
+
+        ok, _ = call_llm(
+            {
+                "model": "openai/o3-mini",
+                "api_key": "sk_test",
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+                "temperature": None,
+                "top_p": None,
+                "max_tokens": None,
+            }
+        )
+
+        self.assertTrue(ok)
+        sent_json = mock_post.call_args.kwargs["json"]
+        self.assertNotIn("temperature", sent_json)
+        self.assertNotIn("top_p", sent_json)
+        self.assertNotIn("max_tokens", sent_json)
+        self.assertNotIn("max_completion_tokens", sent_json)
+        self.assertEqual(get_last_llm_meta()["request_params"], {})
+
+    @patch("spider_agent.agent.models.requests.post")
+    def test_max_completion_tokens_param_for_o3_mini_and_gpt5(self, mock_post):
+        for model_id in ("o3-mini", "gpt-5"):
+            with self.subTest(model=model_id):
+                mock_post.reset_mock()
+                mock_post.return_value = self._ok_response(model_id)
+
+                ok, _ = call_llm(
+                    {
+                        "model": f"openai/{model_id}",
+                        "api_key": "sk_test",
+                        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+                        "temperature": None,
+                        "top_p": None,
+                        "max_tokens": 8192,
+                        "max_tokens_param": "max_completion_tokens",
+                    }
+                )
+
+                self.assertTrue(ok)
+                sent_json = mock_post.call_args.kwargs["json"]
+                self.assertEqual(sent_json["max_completion_tokens"], 8192)
+                self.assertNotIn("max_tokens", sent_json)
+                self.assertNotIn("temperature", sent_json)
+                self.assertNotIn("top_p", sent_json)
+                self.assertEqual(
+                    get_last_llm_meta()["request_params"],
+                    {"max_completion_tokens": 8192},
+                )
+
+    @patch("spider_agent.agent.models.requests.post")
+    def test_legacy_o1_fallback_vs_explicit_max_tokens_param(self, mock_post):
+        # 1. Legacy o1 without max_tokens_param and without max_tokens -> 10000
+        mock_post.return_value = self._ok_response("o1-preview")
+        with self.assertLogs("api-llms", level="WARNING"):
+            ok1, _ = call_llm(
+                {
+                    "model": "openai/o1-preview",
+                    "api_key": "sk_test",
+                    "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+                }
+            )
+        self.assertTrue(ok1)
+        sent1 = mock_post.call_args.kwargs["json"]
+        self.assertEqual(sent1["max_completion_tokens"], 10000)
+        self.assertNotIn("max_tokens", sent1)
+        self.assertNotIn("temperature", sent1)
+        self.assertNotIn("top_p", sent1)
+        self.assertEqual(get_last_llm_meta()["request_params"], {"max_completion_tokens": 10000})
+
+        # 2. Legacy o1 without max_tokens_param but with max_tokens -> preserves caller max_tokens
+        mock_post.reset_mock()
+        mock_post.return_value = self._ok_response("o1-preview")
+        with self.assertLogs("api-llms", level="WARNING"):
+            ok2, _ = call_llm(
+                {
+                    "model": "openai/o1-preview",
+                    "api_key": "sk_test",
+                    "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+                    "max_tokens": 4096,
+                    "temperature": 0.5,
+                    "top_p": 0.9,
+                }
+            )
+        self.assertTrue(ok2)
+        sent2 = mock_post.call_args.kwargs["json"]
+        self.assertEqual(sent2["max_completion_tokens"], 4096)
+        self.assertNotIn("max_tokens", sent2)
+        self.assertNotIn("temperature", sent2)
+        self.assertNotIn("top_p", sent2)
+        self.assertEqual(get_last_llm_meta()["request_params"], {"max_completion_tokens": 4096})
+
+        # 2b. Legacy o1 with explicit max_tokens=None omits max_completion_tokens (does not inject 10000)
+        mock_post.reset_mock()
+        mock_post.return_value = self._ok_response("o1-preview")
+        with self.assertLogs("api-llms", level="WARNING"):
+            ok2b, _ = call_llm(
+                {
+                    "model": "openai/o1-preview",
+                    "api_key": "sk_test",
+                    "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+                    "max_tokens": None,
+                }
+            )
+        self.assertTrue(ok2b)
+        sent2b = mock_post.call_args.kwargs["json"]
+        self.assertNotIn("max_completion_tokens", sent2b)
+        self.assertNotIn("max_tokens", sent2b)
+        self.assertNotIn("temperature", sent2b)
+        self.assertNotIn("top_p", sent2b)
+        self.assertEqual(get_last_llm_meta()["request_params"], {})
+
+        # 3. Explicit max_tokens_param on o1 is honored without silent rewrite
+        mock_post.reset_mock()
+        mock_post.return_value = self._ok_response("o1-preview")
+        ok3, _ = call_llm(
+            {
+                "model": "openai/o1-preview",
+                "api_key": "sk_test",
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+                "max_tokens": 2048,
+                "max_tokens_param": "max_completion_tokens",
+                "temperature": 1.0,
+                "top_p": None,
+            }
+        )
+        self.assertTrue(ok3)
+        sent3 = mock_post.call_args.kwargs["json"]
+        self.assertEqual(sent3["max_completion_tokens"], 2048)
+        self.assertEqual(sent3["temperature"], 1.0)
+        self.assertNotIn("top_p", sent3)
+        self.assertNotIn("max_tokens", sent3)
+        self.assertEqual(
+            get_last_llm_meta()["request_params"],
+            {"temperature": 1.0, "max_completion_tokens": 2048},
+        )
+
+    @patch("spider_agent.agent.models.requests.post")
+    def test_invalid_max_tokens_param_raises_before_http(self, mock_post):
+        with self.assertRaises(ValueError):
+            call_llm(
+                {
+                    "model": "openai/o3-mini",
+                    "api_key": "sk_test",
+                    "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+                    "max_tokens": 4096,
+                    "max_tokens_param": "max_output_tokens",
+                }
+            )
+        mock_post.assert_not_called()
+
+    @patch("spider_agent.agent.models.requests.post")
+    def test_prompt_agent_forwards_decoding_params_and_max_tokens_param(self, mock_post):
+        mock_post.return_value = self._ok_response("o3-mini")
+        mock_env = MagicMock()
+        mock_env.task_config = {
+            "instance_id": "test_decoding_agent",
+            "question": "Count records.",
+            "type": "PostgreSQL",
+        }
+        agent = PromptAgent(
+            model="o3-mini",
+            provider="openai",
+            api_key="sk_test",
+            temperature=0.0,
+            top_p=None,
+            max_tokens=4096,
+            max_tokens_param="max_completion_tokens",
+            max_steps=5,
+        )
+        agent.set_env_and_task(mock_env)
+
+        response, action = agent.predict("Observation: start")
+
+        self.assertIn("Terminate", response)
+        self.assertIsNotNone(action)
+        sent_json = mock_post.call_args.kwargs["json"]
+        self.assertEqual(sent_json["temperature"], 0.0)
+        self.assertNotIn("top_p", sent_json)
+        self.assertEqual(sent_json["max_completion_tokens"], 4096)
+        self.assertNotIn("max_tokens", sent_json)
+        self.assertEqual(
+            agent.last_llm_meta["request_params"],
+            {"temperature": 0.0, "max_completion_tokens": 4096},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

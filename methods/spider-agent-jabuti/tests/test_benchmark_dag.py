@@ -257,6 +257,183 @@ class BenchmarkDagGeneratorTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 gen.parse_args(["--benchmark-dag", "--local-pilot"])
 
+    def test_build_benchmark_dag_decoding_flags_and_backward_compat(self):
+        tasks = [{"instance_id": "local_jabuti_000"}]
+        default_wf = gen.build_benchmark_dag(
+            tasks=tasks,
+            prediction_image="pred:1",
+            evaluation_image="eval:1",
+            sql_config_path="/trusted/sql.json",
+            model="gpt-4o",
+            provider="openai",
+        )
+        default_argv = shlex.split(default_wf["spec"]["activities"][0]["run"])
+        for flag in ("--temperature", "--top_p", "--max_tokens", "--max_tokens_param"):
+            self.assertNotIn(flag, default_argv)
+
+        explicit_wf = gen.build_benchmark_dag(
+            tasks=tasks,
+            prediction_image="pred:1",
+            evaluation_image="eval:1",
+            sql_config_path="/trusted/sql.json",
+            model="gpt-5",
+            provider="openai",
+            temperature=0.0,
+            top_p=None,
+            max_tokens=8192,
+            max_tokens_param="max_completion_tokens",
+        )
+        explicit_argv = shlex.split(explicit_wf["spec"]["activities"][0]["run"])
+        self.assertEqual(explicit_argv[explicit_argv.index("--temperature") + 1], "0.0")
+        self.assertEqual(explicit_argv[explicit_argv.index("--top_p") + 1], "none")
+        self.assertEqual(explicit_argv[explicit_argv.index("--max_tokens") + 1], "8192")
+        self.assertEqual(
+            explicit_argv[explicit_argv.index("--max_tokens_param") + 1],
+            "max_completion_tokens",
+        )
+
+        default_param_wf = gen.build_benchmark_dag(
+            tasks=tasks,
+            prediction_image="pred:1",
+            evaluation_image="eval:1",
+            sql_config_path="/trusted/sql.json",
+            model="gpt-4o",
+            provider="openai",
+            temperature=0.0,
+            max_tokens_param="max_tokens",
+        )
+        default_param_argv = shlex.split(default_param_wf["spec"]["activities"][0]["run"])
+        self.assertEqual(default_param_argv[default_param_argv.index("--temperature") + 1], "0.0")
+        self.assertNotIn("--max_tokens_param", default_param_argv)
+
+        for bad_kwargs in (
+            {"temperature": -0.5},
+            {"top_p": 0.0},
+            {"max_tokens": 0},
+            {"max_tokens_param": "invalid_param"},
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs), self.assertRaises(ValueError):
+                gen.build_benchmark_dag(
+                    tasks=tasks,
+                    prediction_image="pred:1",
+                    evaluation_image="eval:1",
+                    sql_config_path="/trusted/sql.json",
+                    model="gpt-4o",
+                    provider="openai",
+                    **bad_kwargs,
+                )
+
+    def test_benchmark_dag_cli_decoding_flags_and_model_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_args = [
+                "--benchmark-dag",
+                "--instances", "0",
+                "--prediction-image", "pred:v1",
+                "--evaluation-image", "eval:v1",
+                "--sql-config-path", "/trusted/sql.json",
+                "--provider", "openai",
+                "--model", "gpt-5",
+            ]
+
+            # 1. Direct CLI flags
+            out_cli = root / "cli.yaml"
+            rc = gen.main(base_args + [
+                "--temperature", "0.0",
+                "--top-p", "none",
+                "--max-tokens", "8192",
+                "--max-tokens-param", "max_completion_tokens",
+                "--output_yaml", str(out_cli),
+            ])
+            self.assertEqual(rc, 0)
+            cli_doc = _parse_yaml_with_ruby_or_fallback(str(out_cli))
+            cli_argv = shlex.split(cli_doc["spec"]["activities"][0]["run"])
+            self.assertEqual(cli_argv[cli_argv.index("--temperature") + 1], "0.0")
+            self.assertEqual(cli_argv[cli_argv.index("--top_p") + 1], "none")
+            self.assertEqual(cli_argv[cli_argv.index("--max_tokens") + 1], "8192")
+            self.assertEqual(cli_argv[cli_argv.index("--max_tokens_param") + 1], "max_completion_tokens")
+
+            # 2. JSON model-config file (with defaults and model-specific entry)
+            json_cfg = root / "models.json"
+            json_cfg.write_text(json.dumps({
+                "schema_version": "jabuti-model-config-v1",
+                "defaults": {"temperature": 0.2},
+                "models": {
+                    "openai/gpt-5": {
+                        "temperature": None,
+                        "top_p": None,
+                        "max_tokens": 4096,
+                        "max_tokens_param": "max_completion_tokens",
+                    }
+                },
+            }), encoding="utf-8")
+            out_json = root / "from_json.yaml"
+            rc_json = gen.main(base_args + [
+                "--model-config", str(json_cfg),
+                "--output_yaml", str(out_json),
+            ])
+            self.assertEqual(rc_json, 0)
+            json_doc = _parse_yaml_with_ruby_or_fallback(str(out_json))
+            json_argv = shlex.split(json_doc["spec"]["activities"][0]["run"])
+            self.assertEqual(json_argv[json_argv.index("--temperature") + 1], "none")
+            self.assertEqual(json_argv[json_argv.index("--top_p") + 1], "none")
+            self.assertEqual(json_argv[json_argv.index("--max_tokens") + 1], "4096")
+            self.assertEqual(json_argv[json_argv.index("--max_tokens_param") + 1], "max_completion_tokens")
+
+            # 3. YAML model-config with CLI override
+            yaml_cfg = root / "models.yaml"
+            yaml_cfg.write_text(
+                "schema_version: jabuti-model-config-v1\n"
+                "defaults:\n"
+                "  temperature: 0.3\n"
+                "models:\n"
+                "  openai/gpt-5:\n"
+                "    top_p: none\n"
+                "    max_tokens: 4096\n"
+                "    max_tokens_param: max_completion_tokens\n",
+                encoding="utf-8",
+            )
+            out_override = root / "override.yaml"
+            rc_override = gen.main(base_args + [
+                "--model-config", str(yaml_cfg),
+                "--temperature", "0.0",
+                "--max-tokens", "none",
+                "--output_yaml", str(out_override),
+            ])
+            self.assertEqual(rc_override, 0)
+            ov_doc = _parse_yaml_with_ruby_or_fallback(str(out_override))
+            ov_argv = shlex.split(ov_doc["spec"]["activities"][0]["run"])
+            self.assertEqual(ov_argv[ov_argv.index("--temperature") + 1], "0.0")
+            self.assertEqual(ov_argv[ov_argv.index("--top_p") + 1], "none")
+            self.assertEqual(ov_argv[ov_argv.index("--max_tokens") + 1], "none")
+            self.assertEqual(ov_argv[ov_argv.index("--max_tokens_param") + 1], "max_completion_tokens")
+
+            # 4. Reject decoding flags without --benchmark-dag
+            for flag_pair in (
+                ["--temperature", "0.0"],
+                ["--top-p", "0.9"],
+                ["--max-tokens", "2500"],
+                ["--max-tokens-param", "max_tokens"],
+                ["--model-config", str(json_cfg)],
+            ):
+                with self.subTest(without_benchmark_dag=flag_pair):
+                    self.assertEqual(gen.main(flag_pair + ["--output_yaml", str(root / "no.yaml")]), 1)
+
+            # 5. Reject invalid decoding values under --benchmark-dag
+            for bad_flags in (
+                ["--temperature", "2.5"],
+                ["--temperature", "not-a-float"],
+                ["--top-p", "0.0"],
+                ["--max-tokens", "0"],
+                ["--max-tokens", "12.5"],
+                ["--model-config", str(root / "missing.yaml")],
+            ):
+                with self.subTest(invalid_decoding=bad_flags):
+                    self.assertEqual(gen.main(base_args + bad_flags + ["--output_yaml", str(root / "bad.yaml")]), 1)
+
+            with self.assertRaises(SystemExit):
+                gen.parse_args(base_args + ["--max-tokens-param", "invalid"])
+
 
 class ParallelPlanTests(unittest.TestCase):
     def test_memory_parsing_and_lane_assignment_w3(self):
